@@ -1,0 +1,125 @@
+# Uma tag vX.Y.Z gera os binários, a imagem do servidor e a release, e atualiza o EasyPanel.
+name: Release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  versao:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: A tag bate com o Cargo.toml?
+        run: |
+          versao=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "v$versao" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::A tag é $GITHUB_REF_NAME, mas o Cargo.toml diz $versao. Use ./release.sh."
+            exit 1
+          fi
+
+  testes:
+    needs: versao
+    uses: ./.github/workflows/ci.yml
+
+  binarios:
+    needs: versao
+    strategy:
+      matrix:
+        include:
+          # Ubuntu mais antigo disponível, para rodar também em sistemas mais velhos.
+          - os: ubuntu-22.04
+            alvo: linux-x86_64
+          - os: windows-latest
+            alvo: windows-x86_64
+            # Dispensa instalar o Visual C++ Redistributable.
+            rustflags: -C target-feature=+crt-static
+    runs-on: ${{ matrix.os }}
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+    steps:
+      - uses: actions/checkout@v7
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y cmake pkg-config libasound2-dev
+      - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p vozerio -p vozerio-server
+      - if: runner.os == 'Linux'
+        run: |
+          for nome in vozerio vozerio-server; do
+            tar -czf "$nome-$GITHUB_REF_NAME-${{ matrix.alvo }}.tar.gz" -C target/release "$nome"
+          done
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($nome in "vozerio", "vozerio-server") {
+            Compress-Archive "target/release/$nome.exe" "$nome-$env:GITHUB_REF_NAME-${{ matrix.alvo }}.zip"
+          }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.alvo }}
+          path: |
+            *.tar.gz
+            *.zip
+          if-no-files-found: error
+
+  imagem:
+    needs: [testes, binarios]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@v6
+        id: meta
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/vozerio-server
+          # Publica X.Y.Z e latest.
+          tags: type=semver,pattern={{version}}
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+  release:
+    needs: imagem
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: arquivos
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" arquivos/* --verify-tag --title "Vozerio $GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+
+  easypanel:
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          URL: ${{ secrets.EASYPANEL_DEPLOY_URL }}
+        run: |
+          if [ -z "$URL" ]; then
+            echo "::notice::Sem o segredo EASYPANEL_DEPLOY_URL: o servidor não foi atualizado sozinho."
+            exit 0
+          fi
+          curl -fsS --retry 3 --max-time 60 -X POST -o /dev/null "$URL"

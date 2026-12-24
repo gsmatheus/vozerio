@@ -1,0 +1,16 @@
+[package]
+name = "vozerio"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+vozerio-client-core.workspace = true
+vozerio-protocol.workspace = true
+anyhow.workspace = true
+tracing-subscriber.workspace = true
+eframe = "0.38"
+egui_extras = { version = "0.38", default-features = false, features = ["svg"] }
+
+[features]
+# Telas com os dados do Figma, para comparar o app com o desenho.
+demo = []

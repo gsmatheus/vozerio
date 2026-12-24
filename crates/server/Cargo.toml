@@ -1,0 +1,18 @@
+[package]
+name = "vozerio-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+vozerio-protocol.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+bytes.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
