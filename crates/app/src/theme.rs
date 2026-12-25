@@ -162,11 +162,9 @@ icons! {
     Minimize = "minimize.svg",
     Maximize = "maximize.svg",
     Close = "close.svg",
-    Arrow = "forward.svg",
-    Back = "back.svg",
     Down = "down.svg",
     Mini = "mini.svg",
-    Settings = "settings.svg",
+    Edit = "edit.svg",
 }
 
 impl Icon {

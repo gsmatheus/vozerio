@@ -10,6 +10,17 @@ use std::{
 };
 use vozerio_protocol::UserId;
 
+/// The cut-off of someone who never touched it.
+pub const DEFAULT_GATE: f32 = 0.008;
+
+/// The server a new install goes to, chosen when the app is built. Without one, the app asks for it.
+pub const DEFAULT_SERVER: Option<&str> = match option_env!("VOZERIO_DEFAULT_SERVER") {
+    Some(address) if !address.is_empty() => Some(address),
+    _ => None,
+};
+/// The address of an install that never chose one.
+pub const LOCAL_SERVER: &str = "127.0.0.1";
+
 /// Language of the interface.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "String", into = "&'static str")]
@@ -65,8 +76,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             name: String::new(),
-            server: "127.0.0.1".into(),
-            gate: 0.008,
+            server: DEFAULT_SERVER.unwrap_or(LOCAL_SERVER).into(),
+            gate: DEFAULT_GATE,
             microphone: None,
             speaker: None,
             dark: None,
@@ -113,11 +124,18 @@ impl Profile {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         let key = load_or_create_key(&dir.join("identity.key"))?;
         let path = dir.join("settings.json");
-        let settings = match std::fs::read(&path) {
+        let mut settings: Settings = match std::fs::read(&path) {
             Ok(raw) => serde_json::from_slice(&raw).with_context(|| format!("reading {}", path.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
+        // An earlier version saved the placeholder with the name, before connecting anywhere.
+        if let Some(address) = DEFAULT_SERVER
+            && settings.server == LOCAL_SERVER
+            && settings.known_servers.is_empty()
+        {
+            settings.server = address.into();
+        }
         Ok(Self { dir: dir.to_owned(), key, settings })
     }
 

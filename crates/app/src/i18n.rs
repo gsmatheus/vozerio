@@ -21,31 +21,39 @@ macro_rules! texts {
 }
 
 texts! {
-    language_name save_failed paste_code invite_saved close_notice people_zero people_one people_other
-    need_invite crypto_setup crypto_mismatch call_no_answer sound_failed
-    invite_incomplete not_connected invite_not_stored replaced version_mismatch
-    unexpected_reply invalid_address invalid_port address_not_found no_answer cannot_connect
-    refusal_empty_name refusal_name_too_long refusal_name_invalid refusal_unexpected_message
-    refusal_invalid_session refusal_unconfirmed_id refusal_no_new_people refusal_too_many_ids
+    language_name save_failed close_notice crypto_setup crypto_mismatch
+    call_no_answer sound_failed not_connected replaced version_mismatch unexpected_reply invalid_address
+    invalid_port address_not_found no_answer cannot_connect refusal_empty_name refusal_name_too_long
+    refusal_name_invalid refusal_unexpected_message refusal_invalid_session refusal_unconfirmed_id
+    refusal_no_new_people refusal_too_many_ids refusal_invite_not_found refusal_invalid_join
+    refusal_key_timeout refusal_internal settings microphone output searching none_found system_default
+    system_default_named test_sound hear_myself stop_hearing dark_mode language your_name save name_changed
+    name_changed_in_call server_address address_example connect cancel address_missing last_time now
+    not_same_server server_changed_text do_not_connect trust_this_one getting_back dropped_now dropped_one
+    dropped_many try_now where_do_you_meet type_the_address you no_output output_failed no_microphone
+    microphone_failed turn_microphone_on turn_microphone_off press_m only_listening open_window back close
+    maximize minimize mini_window app_stopped app_not_opened details_in windows_closed_app step_of name_title
+    name_text continue_button choose_title have_invite have_invite_text want_group want_group_text join_title
+    join_text join_again_text code_label join_button create_title create_text group_name_label
+    group_name_example create_group connecting_wait options invite_friends voice_rooms new_room other_groups
+    add_group empty_room enter you_are_here you_mark in_a_call talking_one talking_other first_room enter_call
+    leave_call not_in_title not_in_text one_talking two_talking many_talking switch_note in_call_text
+    solo_text mic_off_note no_mic_note mic_turn_off mic_turn_on mic_missing_banner mic_failed_banner
+    choose_microphone offline_now offline_one offline_many mic_only_on_join call_bar_title call_bar_mic_on
+    call_bar_mic_off go_to_call see_call bar_mic_off bar_mic_on nobody_yet rooms group_options open_now
+    no_rooms_title no_rooms_owner no_rooms_member invite_title invite_text invite_message invite_message_server copy_invite copied
+    later new_code_ready_title new_code_ready_text code_missing code_missing_owner make_code type_code
+    members_one members_other member_left created_it change_code delete_group leave_group leave_group_hint
+    remove remove_named remove_title remove_text remove_lost_text delete_title delete_group_text leave_title
+    change_code_title change_code_text change_code_lost_text change_code_button delete_room delete_room_text
+    delete delete_named new_room_text room_name_label room_name_example create_room other_group join_card_text
+    create_card create_card_text join_dialog_title join_dialog_text create_dialog_text name_dialog_text
+    sensitivity sensitivity_hint sensitivity_auto sensitivity_all sensitivity_manual test_microphone stop_test
+    hearing_you say_something advanced other_server default_server connecting_title connecting_text
+    trouble_title need_invite invite_incomplete invite_not_stored invite_saved invite_replaced invite_missing
     refusal_no_new_servers refusal_too_many_servers refusal_server_limit refusal_group_limit
-    refusal_invite_not_found refusal_owner_cannot_leave refusal_owner_only refusal_group_not_found
-    refusal_group_full refusal_invalid_join refusal_outdated_invite refusal_key_timeout refusal_not_a_member
-    refusal_owner_cannot_be_removed refusal_stale_key refusal_internal settings sensitivity sensitivity_hint microphone output
-    searching none_found system_default system_default_named test_sound hear_myself stop_hearing dark_mode
-    language change_name change_address you_are_at what_to_call_you your_name save name_changed name_changed_in_call id_copied
-    id_tooltip copy_my_id start your_id click_to_copy where_do_you_meet type_the_address server_address
-    address_example connect cancel address_missing last_time now not_same_server server_changed_text
-    do_not_connect trust_this_one getting_back dropped_now dropped_one dropped_many voice_not_going try_now
-    create_or_join new_server_name server_name_example create invite_code paste_here join new_group
-    group_name_in group_name group_name_example delete_title leave_title remove_title delete_server_text
-    leave_server_text delete_group_text remove_member_text delete_server leave_server delete_group
-    remove_member keep_as_is you online offline copy_invite copied create_group invite_missing code_missing code_missing_owner
-    enter_code new_code new_code_title new_code_text new_code_lost_text remove_member_lost_text
-    invite_replaced remove_named remove just_you open_named server_tooltip no_output output_failed
-    leave no_microphone microphone_failed microphone_off microphone_on only_listening press_m
-    turn_microphone_on turn_microphone_off pick_a_group invite_action invite_to back_to join_group delete
-    delete_named empty open_window back forward close maximize minimize mini_window app_stopped
-    app_not_opened details_in windows_closed_app
+    refusal_owner_cannot_leave refusal_owner_only refusal_group_not_found refusal_group_full
+    refusal_outdated_invite refusal_not_a_member refusal_owner_cannot_be_removed refusal_stale_key id_tooltip
 }
 
 /// The catalog of each language, in the order of `Language::ALL`.
@@ -98,14 +106,6 @@ pub fn fill(text: &str, values: &[(&str, &str)]) -> String {
     }
     out.push_str(rest);
     out
-}
-
-pub fn count_people(n: usize) -> String {
-    match n {
-        0 => t().people_zero.clone(),
-        1 => t().people_one.clone(),
-        n => fill(&t().people_other, &[("count", &n.to_string())]),
-    }
 }
 
 pub fn refusal(reason: Refusal) -> String {

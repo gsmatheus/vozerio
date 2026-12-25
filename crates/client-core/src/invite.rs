@@ -65,6 +65,31 @@ pub fn parse_code(input: &str) -> Option<String> {
     (code.len() == CODE_CHARS && code.bytes().all(|c| ALPHABET.contains(&c))).then_some(code)
 }
 
+/// The one code inside what someone pasted: the code alone, or a whole message around it.
+/// `None` when there is none, or more than one and no telling which.
+pub fn find_code(input: &str) -> Option<String> {
+    if let Some(code) = parse_code(input) {
+        return Some(code);
+    }
+    let is_dash = |c: char| matches!(c, '-' | '\u{2010}'..='\u{2015}' | '\u{2212}');
+    let (mut in_blocks, mut in_one_piece) = (Vec::new(), Vec::new());
+    for token in input.split(|c: char| !c.is_alphanumeric() && !is_dash(c)) {
+        let token = token.trim_matches(is_dash);
+        let blocks: Vec<&str> = token.split(is_dash).collect();
+        let Some(code) = parse_code(&blocks.concat()) else { continue };
+        if blocks.len() == 3 && blocks.iter().all(|b| b.len() == 4) {
+            in_blocks.push(code);
+        // A plain twelve-letter word could pass for a code: it has to look like one.
+        } else if blocks.len() == 1 && token.bytes().any(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
+            in_one_piece.push(code);
+        }
+    }
+    let mut found = if in_blocks.is_empty() { in_one_piece } else { in_blocks };
+    found.sort();
+    found.dedup();
+    if found.len() == 1 { found.pop() } else { None }
+}
+
 /// The code to show and copy, in blocks of four.
 pub fn code_text(code: &str) -> String {
     let blocks: Vec<&str> = code.as_bytes().chunks(4).map(|b| std::str::from_utf8(b).unwrap_or_default()).collect();
@@ -239,6 +264,33 @@ mod tests {
         assert_eq!(parse_code(&format!("  {} ", text.to_lowercase())), Some(code));
         for bad in ["", "ABCD-EFGH", "ABCD-EFGH-JKMN-P", "0000-0000-0000", "ABCD-EFGH-JKMI", "ABCD.EFGH.JKMN"] {
             assert_eq!(parse_code(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_code_is_found_inside_a_pasted_message() {
+        let code = Some("K7QF2MXR9TDW".to_string());
+        for text in [
+            "k7qf 2mxr 9tdw",
+            "Entra no nosso grupo de voz, “Os de Sempre”. Baixe em github.com/gsmatheus/vozerio/releases \
+             e cole este código: K7QF-2MXR-9TDW",
+            "código:\u{a0}K7QF–2MXR–9TDW.",
+            "*K7QF-2MXR-9TDW*",
+            "o código é K7QF2MXR9TDW, entra lá",
+            "K7QF-2MXR-9TDW (repito: k7qf-2mxr-9tdw)",
+            "eles atravessaram a sala: K7QF-2MXR-9TDW",
+        ] {
+            assert_eq!(find_code(text), code, "{text}");
+        }
+        for text in [
+            "",
+            "entra lá no grupo",
+            "eles atravessaram a sala",
+            "K7QF-2MXR-9TDW ou K7QF-2MXR-9TDX",
+            "códigoK7QF-2MXR-9TDW",
+            "K7QF-2MXR-9TDW-ABCD",
+        ] {
+            assert_eq!(find_code(text), None, "{text}");
         }
     }
 

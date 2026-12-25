@@ -1,28 +1,68 @@
-//! One screen per job, with the Figma measurements. Each one serves the three window widths.
+//! One module per part of the app, with the Figma measurements.
 
-mod call;
-mod entry;
-mod forms;
-mod home;
+mod dialogs;
 mod mini;
-mod server;
+mod narrow;
+mod onboarding;
+mod room;
 mod settings;
+mod sidebar;
 
-pub use home::SIDE;
+pub use dialogs::Dialog;
 pub use mini::Mini;
+pub use onboarding::Step;
 
-use crate::ui::{Layout, Mode};
-use eframe::egui::{Rect, pos2, vec2};
+use crate::{
+    i18n::t,
+    ui::{App, Mode, Stage},
+};
+use eframe::egui::{Rect, Ui, pos2, vec2};
+use vozerio_client_core::View;
+use vozerio_protocol::{GroupInfo, ServerInfo};
 
-/// The middle column: 640 wide, or what fits with a margin of 20.
-fn column(layout: Layout) -> Rect {
-    let pane = layout.pane;
-    let width = (pane.width() - 40.0).min(640.0);
-    let left = (pane.center().x - width / 2.0).round();
-    Rect::from_min_size(pos2(left, pane.top()), vec2(width, pane.height()))
+/// What is beside the sidebar, or the whole of a narrow window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Page {
+    #[default]
+    Rooms,
+    Settings,
+    /// The narrow window's list of groups and actions.
+    Menu,
 }
 
-/// Where the titles start.
-fn title_top(layout: Layout) -> f32 {
-    layout.pane.top() + if layout.mode == Mode::Wide { 112.0 } else { 84.0 }
+/// Width of the sidebar.
+const SIDE: f32 = 264.0;
+
+/// The name of a room. The server creates the first one with a fixed name, shown here in the
+/// person's language.
+pub fn room_name<'a>(server: &ServerInfo, room: &'a GroupInfo) -> &'a str {
+    let first = server.groups.iter().map(|g| g.id).min() == Some(room.id);
+    if first && room.name == "General" { &t().first_room } else { &room.name }
+}
+
+impl App {
+    pub fn screens(&mut self, ui: &mut Ui, full: Rect, view: &View, stage: Stage) {
+        match stage {
+            Stage::Name => self.name_step(ui, full, view),
+            Stage::Address => self.address_step(ui, full, view),
+            Stage::Changed => self.changed_step(ui, full, view),
+            Stage::Connecting => self.connecting_step(ui, full, view),
+            Stage::Start(step) => self.start_step(ui, full, view, step),
+            Stage::Main if self.mode == Mode::Narrow => self.narrow(ui, full, view),
+            Stage::Main => {
+                // The menu only exists in a narrow window.
+                if self.page == Page::Menu {
+                    self.page = Page::Rooms;
+                }
+                let side = Rect::from_min_size(full.min, vec2(SIDE, full.height()));
+                let pane = Rect::from_min_max(pos2(side.right(), full.top()), full.max);
+                self.sidebar(ui, view, side);
+                if self.page == Page::Settings {
+                    self.settings(ui, view, pane);
+                } else {
+                    self.room_view(ui, view, pane);
+                }
+            }
+        }
+    }
 }

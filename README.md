@@ -4,7 +4,7 @@
 
 **Group voice calls with no sign-up.**
 
-Open the app, pick a name, create a server, make some groups and start talking.
+Open the app, pick a name, create a group or paste a friend's invite, and join the conversation.
 A small Rust server of your own sits in the middle.
 
 [![CI](https://github.com/gsmatheus/vozerio/actions/workflows/ci.yml/badge.svg)](https://github.com/gsmatheus/vozerio/actions/workflows/ci.yml)
@@ -22,64 +22,78 @@ The interface comes in English (default) and Brazilian Portuguese.
 ## Features
 
 - **No account.** Your computer creates a unique ID on first launch. There is no e-mail, phone number or password.
-- **Servers and groups.** Create a server, invite friends with a short code like `K7QF-2MXR-9TDW` and split
-  them into voice groups.
+- **Groups and voice rooms.** Create a group, send your friends the ready-made invite message with its short
+  code like `K7QF-2MXR-9TDW`, and add more rooms when you want to split up. You see who is in each room
+  before joining.
 - **End-to-end encrypted calls.** The server relays the voice but cannot listen to it.
 - **See who is talking.** Everyone gets a shape drawn from their ID, the same on every computer.
   Filled means the microphone is open, ripples mean they are speaking, and an outline means muted.
 - **One key to mute.** Press `M` during a call.
 - **Mini window.** Shrink the call to a small floating bar that asks to stay on top of other windows.
-- **Settings from anywhere.** The gear in the window bar, even before connecting: microphone, output,
-  noise threshold, hearing your own voice, theme and language.
-- **Remove people.** The owner of a server can take someone out, which also changes the invite code. Everyone
+- **Settings.** Your name, microphone and output with a microphone test, sensitivity, language, dark mode and
+  the server address.
+- **Remove people.** The owner of a group can take someone out, which also changes the invite code. Everyone
   else carries on without doing anything.
 - **Light and dark themes**, with a layout that adapts from a narrow strip to a wide window.
 - **Reconnects by itself** when the server restarts or the network drops.
 
 ## Screenshots
 
-### First launch and home
+### First use
 
 <table>
   <tr>
     <td width="33%"><img src="docs/screenshots/welcome.png" alt="Welcome screen asking for your name"></td>
-    <td width="33%"><img src="docs/screenshots/home.png" alt="Home screen listing servers and groups"></td>
-    <td width="33%"><img src="docs/screenshots/home-in-call.png" alt="Home screen while in a call"></td>
+    <td width="33%"><img src="docs/screenshots/start.png" alt="Choice between joining with an invite and creating a group"></td>
+    <td width="33%"><img src="docs/screenshots/join.png" alt="Screen to paste the invite code"></td>
   </tr>
   <tr>
     <td align="center">Pick a name</td>
-    <td align="center">Your servers and groups</td>
-    <td align="center">Browse without leaving the call</td>
+    <td align="center">Join or create</td>
+    <td align="center">Paste the invite</td>
   </tr>
 </table>
 
-### In a call
+### In a group
 
 <table>
   <tr>
-    <td width="33%"><img src="docs/screenshots/call.png" alt="Call screen, light theme"></td>
-    <td width="33%"><img src="docs/screenshots/call-dark.png" alt="Call screen, dark theme"></td>
-    <td width="33%"><img src="docs/screenshots/crowd.png" alt="Call screen with many people"></td>
+    <td width="33%"><img src="docs/screenshots/room.png" alt="A room seen from outside, with who is talking"></td>
+    <td width="33%"><img src="docs/screenshots/call.png" alt="A call, light theme"></td>
+    <td width="33%"><img src="docs/screenshots/call-dark.png" alt="A call, dark theme"></td>
   </tr>
   <tr>
-    <td align="center">Light</td>
+    <td align="center">See who is in before joining</td>
+    <td align="center">In the conversation</td>
     <td align="center">Dark</td>
-    <td align="center">A full room</td>
   </tr>
 </table>
 
-### Server and settings
+<table>
+  <tr>
+    <td width="33%"><img src="docs/screenshots/browsing.png" alt="Looking at another group without leaving the call"></td>
+    <td width="33%"><img src="docs/screenshots/invite.png" alt="Ready-made invite message with its code"></td>
+    <td width="33%"><img src="docs/screenshots/members.png" alt="Group options with the list of members"></td>
+  </tr>
+  <tr>
+    <td align="center">Look around without leaving</td>
+    <td align="center">Invite friends</td>
+    <td align="center">Group options</td>
+  </tr>
+</table>
+
+### Settings and full rooms
 
 <table>
   <tr>
-    <td width="33%"><img src="docs/screenshots/server.png" alt="Server screen with invite code and members"></td>
     <td width="33%"><img src="docs/screenshots/settings.png" alt="Settings screen, light theme"></td>
     <td width="33%"><img src="docs/screenshots/settings-dark.png" alt="Settings screen, dark theme"></td>
+    <td width="33%"><img src="docs/screenshots/crowd.png" alt="A call with many people"></td>
   </tr>
   <tr>
-    <td align="center">Invite and members</td>
     <td align="center">Settings</td>
     <td align="center">Settings, dark</td>
+    <td align="center">A full room</td>
   </tr>
 </table>
 
@@ -93,9 +107,9 @@ The interface comes in English (default) and Brazilian Portuguese.
 ### Narrow window
 
 <p align="center">
-  <img src="docs/screenshots/narrow-home.png" width="220" alt="Home in a narrow window">
+  <img src="docs/screenshots/narrow-rooms.png" width="220" alt="Voice rooms in a narrow window">
   <img src="docs/screenshots/narrow-call.png" width="220" alt="Call in a narrow window">
-  <img src="docs/screenshots/narrow-settings.png" width="220" alt="Settings in a narrow window">
+  <img src="docs/screenshots/narrow-menu.png" width="220" alt="Menu in a narrow window">
 </p>
 
 ## Download
@@ -106,7 +120,8 @@ Ready-to-run builds for Linux and Windows (x86_64) are on the
 Windows may warn that it does not know the program, because it is not signed yet:
 click **More info** and then **Run anyway**.
 
-To talk to someone, you both connect to the same server: type its address on the first screen.
+To talk to someone, you both connect to the same server: after your name, the app asks for its address.
+The invite message the app writes already says which address to type.
 
 ## When the app does not open
 
@@ -174,10 +189,10 @@ Run a single copy of the service: the database and the calls live inside it.
 
 </details>
 
-App and server must be on the same version: 0.0.4 speaks a new protocol, so update both together. When
-updating, restart the server: old data is converted automatically. Invites from before stop working: the
-owner of each server connects first, which creates its new code, and every member pastes that code once
-under "Create or join".
+Apps and server must speak the same protocol; 0.0.4 and 0.0.5 do. Coming from 0.0.3 or older, update both
+together and restart the server: old data is converted automatically. Invites from before stop working: the
+owner of each group connects first, which creates its new code, and every member pastes that code once
+under "Create or join another group".
 
 ## How it works
 
@@ -191,7 +206,7 @@ flowchart LR
 | Part | Folder | What it does |
 | --- | --- | --- |
 | Protocol | `crates/protocol` | Messages exchanged between app and server |
-| Server | `crates/server` | Checks the ID, stores servers and groups (SQLite) and relays encrypted voice |
+| Server | `crates/server` | Checks the ID, stores groups and rooms (SQLite) and relays encrypted voice |
 | App core | `crates/client-core` | Identity, connection, encryption, microphone, codec and playback |
 | App | `crates/app` | Screens (egui) |
 
@@ -212,7 +227,7 @@ flowchart LR
   their app makes a new key and sends it to each remaining member, encrypted to their ID.
 - **Connection:** app and server talk over TLS 1.3. The app remembers the certificate on first
   connection and refuses it if it changes.
-- **Abuse limits:** the server limits connections, new IDs and new servers per address and in total.
+- **Abuse limits:** the server limits connections, new IDs and new groups per address and in total.
   Some panels hide the visitor's address behind one of their own, so the per-address limits are
   generous.
 
@@ -220,7 +235,7 @@ flowchart LR
 
 - No echo cancellation: use headphones.
 - The server still knows who is in each group, their IP addresses, when they speak, and the names of
-  servers and groups. It can drop or delay a call, but not listen to it.
+  groups and rooms. It can drop or delay a call, but not listen to it.
 - There is no ban list: someone who was removed can come back if they are given the new code.
 - Removing someone goes through the server, so a dishonest server could pretend to have done it. The
   removed person still gets none of the new keys.
@@ -242,8 +257,8 @@ cargo test --workspace
 cargo clippy --workspace --all-targets --features vozerio/demo -- -D warnings
 ```
 
-To open a screen with sample data and no server, use `demo` mode. Numbers 1 to 17 are screens,
-`100 + N` is a call with N more people and `200` is a full home screen. Add `VOZERIO_DARK=1` for the
+To open a screen with sample data and no server, use `demo` mode. Numbers 1 to 45 are screens,
+`100 + N` is a call with N more people and `200` is a list of many groups. Add `VOZERIO_DARK=1` for the
 dark theme or `VOZERIO_LANG=pt-BR` for Portuguese:
 
 ```bash
@@ -261,8 +276,11 @@ keys (a test checks it). To add a language, create its file, add a variant to `L
 Commits on `main` only run the tests. To release, with everything committed:
 
 ```bash
-./release.sh 0.0.4
+./release.sh 0.0.5
 ```
 
-It bumps the version, creates the `v0.0.4` tag and pushes it. GitHub then runs the tests, builds the
+It bumps the version, creates the `v0.0.5` tag and pushes it. GitHub then runs the tests, builds the
 Linux and Windows programs, publishes the server image, creates the release and notifies EasyPanel.
+
+To ship an app that connects to a server without asking, set the repository variable
+`VOZERIO_DEFAULT_SERVER` to its address. The address then travels inside the public download.

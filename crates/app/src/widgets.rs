@@ -44,15 +44,14 @@ pub fn button_width(ui: &Ui, text: &str) -> f32 {
     (BODY.width(ui, text) + 40.0).round()
 }
 
-/// A button with its top corner at `pos`, the size of its text.
-pub fn button(ui: &Ui, pos: Pos2, text: &str, kind: Kind) -> Response {
-    let width = if kind == Kind::Text { BODY.width(ui, text) } else { button_width(ui, text) };
-    button_in(ui, Rect::from_min_size(pos, vec2(width, BUTTON)), text, kind)
+pub fn button_in(ui: &Ui, rect: Rect, text: &str, kind: Kind) -> Response {
+    button_as(ui, rect, text, text, kind)
 }
 
-pub fn button_in(ui: &Ui, rect: Rect, text: &str, kind: Kind) -> Response {
+/// A button whose id is not its text, for texts that repeat on the same screen.
+pub fn button_as(ui: &Ui, rect: Rect, id: impl Hash + Debug, text: &str, kind: Kind) -> Response {
     let p = pal(ui.ctx());
-    let response = clickable(ui, rect, ("button", text), text);
+    let response = clickable(ui, rect, ("button", id), text);
     let (fill, ink, over) = match kind {
         Kind::Full => (Some(p.ink), p.paper, p.paper),
         Kind::Light => (Some(p.ground), p.ink, p.ink),
@@ -176,76 +175,45 @@ fn toggle_maximized(ui: &Ui) {
 
 #[derive(Clone, Copy, Default)]
 pub struct Bar {
-    /// `None` hides the arrows; otherwise, whether there is a way back and a way forward.
-    pub arrows: Option<(bool, bool)>,
     pub mini: bool,
-    pub settings: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum BarAction {
-    Back,
-    Forward,
     Mini,
-    Settings,
 }
 
-/// The window bar: back and forward on one side; settings and window sizes on the other.
+/// The window bar: the window sizes, and the mini window during a call.
 pub fn window_bar(ui: &Ui, full: Rect, bar: Bar) -> Option<BarAction> {
     let p = pal(ui.ctx());
-    let mut action = None;
-    let button = |x: f32, label: &str, enabled: bool| {
+    let button = |x: f32, label: &str| {
         let rect = Rect::from_min_size(pos2(x, full.top() + 7.0), vec2(34.0, 34.0));
         let response = clickable(ui, rect, ("window", label), label).on_hover_text(label);
-        if enabled {
-            highlight(ui, &response, rect, RADIUS, p.ink);
-        }
-        (rect.center(), enabled && response.clicked())
+        highlight(ui, &response, rect, RADIUS, p.ink);
+        (rect.center(), response.clicked())
     };
-    if let Some((back, forward)) = bar.arrows {
-        for (x, label, icon, on, what) in [
-            (12.0, &t().back, Icon::Back, back, BarAction::Back),
-            (48.0, &t().forward, Icon::Arrow, forward, BarAction::Forward),
-        ] {
-            let (center, clicked) = button(full.left() + x, label, on);
-            icon.paint(ui, center, 20.0, if on { p.ink } else { p.line });
-            if clicked {
-                action = Some(what);
-            }
-        }
-    }
-    let (center, clicked) = button(full.right() - 46.0, &t().close, true);
+    let (center, clicked) = button(full.right() - 46.0, &t().close);
     Icon::Close.paint(ui, center, 16.0, p.soft);
     if clicked {
         ui.ctx().send_viewport_cmd(ViewportCommand::Close);
     }
-    let (center, clicked) = button(full.right() - 82.0, &t().maximize, true);
+    let (center, clicked) = button(full.right() - 82.0, &t().maximize);
     Icon::Maximize.paint(ui, center, 16.0, p.soft);
     if clicked {
         toggle_maximized(ui);
     }
-    let (center, clicked) = button(full.right() - 118.0, &t().minimize, true);
+    let (center, clicked) = button(full.right() - 118.0, &t().minimize);
     Icon::Minimize.paint(ui, center, 16.0, p.soft);
     if clicked {
         ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
     }
+    if !bar.mini {
+        return None;
+    }
     // Set a little apart from the buttons that act on the window.
-    if bar.settings {
-        let (center, clicked) = button(full.right() - 160.0, &t().settings, true);
-        Icon::Settings.paint(ui, center, 18.0, p.soft);
-        if clicked {
-            action = Some(BarAction::Settings);
-        }
-    }
-    if bar.mini {
-        let x = if bar.settings { 196.0 } else { 160.0 };
-        let (center, clicked) = button(full.right() - x, &t().mini_window, true);
-        Icon::Mini.paint(ui, center, 34.0, p.soft);
-        if clicked {
-            action = Some(BarAction::Mini);
-        }
-    }
-    action
+    let (center, clicked) = button(full.right() - 160.0, &t().mini_window);
+    Icon::Mini.paint(ui, center, 34.0, p.soft);
+    clicked.then_some(BarAction::Mini)
 }
 
 /// Borders to resize by, since the window does not use the system frame.
@@ -273,6 +241,16 @@ pub fn resize_borders(ui: &Ui, r: Rect) {
             ui.ctx().send_viewport_cmd(ViewportCommand::BeginResize(direction));
         }
     }
+}
+
+/// A line of text that acts as a link, with its top corner at `pos`.
+pub fn link(ui: &Ui, pos: Pos2, id: impl Hash + Debug, text: &str, style: Type, color: Color32) -> Response {
+    let width = style.width(ui, text);
+    let rect = Rect::from_min_size(pos, vec2(width, style.line_height()));
+    let response = clickable(ui, rect.expand(4.0), ("link", id), text);
+    highlight(ui, &response, rect.expand2(vec2(6.0, 3.0)), 8, pal(ui.ctx()).ink);
+    style.paint(ui, pos, text, color, width + 1.0);
+    response
 }
 
 /// A card floating over the screen, with a shadow: option lists and the mini window.

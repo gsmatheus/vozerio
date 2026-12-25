@@ -173,7 +173,7 @@ impl Client {
     /// Joins a server with its invite code. The code stays here: the server only gets what it leads to.
     /// `View::joined` tells which server it was.
     pub fn join(&self, code: &str) -> Result<(), JoinError> {
-        let code = invite::parse_code(code).ok_or(JoinError::Incomplete)?;
+        let code = invite::find_code(code).ok_or(JoinError::Incomplete)?;
         let fingerprint = self.fingerprint().ok_or(JoinError::NotConnected)?;
         off_thread(self.commands.clone(), move || {
             let keys = CodeKeys::derive(&code, &fingerprint)?;
