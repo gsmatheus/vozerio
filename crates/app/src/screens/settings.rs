@@ -1,26 +1,30 @@
-//! Settings: sensitivity over your own voice, devices, dark mode, language, name and server address.
-//! It opens from anywhere, a call or not.
+//! Settings: name, devices, the microphone test, its cut-off, language, dark mode and the server.
+//! The microphone only opens here when the person asks to test it.
 
-use super::{column, title_top};
+use super::Dialog;
 use crate::{
     i18n::{self, fill, t},
-    shape,
     theme::*,
-    ui::{App, LEVEL_MAX, Layout, Screen, Side, meter},
+    ui::{App, LEVEL_MAX, Mode, Side, meter},
     widgets::*,
 };
 use eframe::egui::{
-    Align, Area, CornerRadius, CursorIcon, Id, Key, Order, Rect, Role, ScrollArea, Sense, Stroke, Theme, Ui,
+    Area, CornerRadius, CursorIcon, Id, Key, Order, Rect, Response, Role, ScrollArea, Sense, Stroke, Theme, Ui,
     UiBuilder, WidgetInfo, pos2, scroll_area::ScrollSource, vec2,
 };
 use std::{
     sync::{atomic::Ordering::Relaxed, mpsc},
     time::{Duration, Instant},
 };
-use vozerio_client_core::{Language, Status, View, audio};
-use vozerio_protocol::{ClientMsg, MAX_NAME_CHARS};
+use vozerio_client_core::{Language, View, audio, profile::DEFAULT_GATE};
 
 const OPTION: f32 = 44.0;
+/// Width of the rows in the design.
+const COLUMN: f32 = 476.0;
+const ROW: f32 = 36.0;
+/// From one row to the next.
+const STEP: f32 = 46.0;
+const BARS: usize = 8;
 
 /// One row that opens a list to choose from.
 struct Choice {
@@ -31,20 +35,55 @@ struct Choice {
     selected: Option<String>,
 }
 
-impl App {
-    pub fn settings(&mut self, ui: &mut Ui, layout: Layout, view: &View) {
-        let in_call = view.snapshot.current_group.is_some();
-        self.listen(in_call);
-        let p = pal(ui.ctx());
-        let col = column(layout);
-        let top = title_top(layout);
-        let (x, width, right) = (col.left(), col.width(), col.right());
-        TITLE.paint(ui, pos2(x, top), &t().settings, p.ink, width - 80.0);
-        self.own_shape(ui, view, pos2(right - 32.0, top + 19.0));
+/// How the microphone decides what to send.
+#[derive(Clone, Copy, PartialEq)]
+enum Cut {
+    Auto,
+    All,
+    Manual,
+}
 
-        let bar = self.bottom_call_bar(ui, layout, view);
-        let bottom = bar.map_or(layout.pane.bottom() - 16.0, |top| top - 8.0);
-        let area = Rect::from_min_max(pos2(layout.pane.left(), top + 50.0), pos2(layout.pane.right(), bottom));
+impl Cut {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Auto => &t().sensitivity_auto,
+            Self::All => &t().sensitivity_all,
+            Self::Manual => &t().sensitivity_manual,
+        }
+    }
+
+    fn code(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::All => "all",
+            Self::Manual => "manual",
+        }
+    }
+}
+
+impl App {
+    pub fn settings(&mut self, ui: &mut Ui, view: &View, pane: Rect) {
+        self.scan_devices();
+        let p = pal(ui.ctx());
+        let narrow = self.mode == Mode::Narrow;
+        let width = COLUMN.min(pane.width() - 40.0);
+        let x = (pane.center().x - width / 2.0).round();
+        let top = pane.top() + ((pane.height() - DESIGN.y) / 2.0).round().max(0.0);
+        let back = format!("← {}", t().back);
+        if link(ui, pos2(x, top + 48.0), "back from settings", &back, SMALL, p.soft).clicked() {
+            self.close_page();
+            return;
+        }
+        TITLE.paint(ui, pos2(x, top + 78.0), &t().settings, p.ink, width);
+
+        let in_call = view.snapshot.current_group.is_some();
+        let footer = match (in_call, narrow) {
+            (false, _) => 16.0,
+            (true, false) => 119.0,
+            (true, true) => 160.0,
+        };
+        let bottom = (pane.bottom() - footer).max(top + 170.0);
+        let area = Rect::from_min_max(pos2(pane.left(), top + 120.0), pos2(pane.right(), bottom));
         let mut child = ui.new_child(UiBuilder::new().id_salt("settings").max_rect(area));
         child.set_clip_rect(area.intersect(ui.clip_rect()));
         ScrollArea::vertical()
@@ -53,124 +92,229 @@ impl App {
             .scroll_source(ScrollSource::MOUSE_WHEEL | ScrollSource::SCROLL_BAR)
             .show(&mut child, |ui| {
                 let origin = ui.cursor().top();
-                let at = Rect::from_min_size(pos2(x, origin + 12.0), vec2(width, 0.0));
-                let end = self.options(ui, layout, view, at);
-                let used = Rect::from_min_max(pos2(area.left(), origin), pos2(area.right(), end));
+                let at = Rect::from_min_size(pos2(x, origin + 6.0), vec2(width, 0.0));
+                let end = self.rows(ui, view, at, pane);
+                let used = Rect::from_min_max(pos2(area.left(), origin), pos2(area.right(), end + 8.0));
                 ui.allocate_rect(used, Sense::hover());
             });
+        if in_call {
+            self.call_footer(ui, view, pane);
+        }
     }
 
-    /// Everything under the title, starting at `at`. Returns where it ends.
-    fn options(&mut self, ui: &mut Ui, layout: Layout, view: &View, at: Rect) -> f32 {
+    /// Every row, from `at` down. Returns where they end.
+    fn rows(&mut self, ui: &mut Ui, view: &View, at: Rect, pane: Rect) -> f32 {
         let p = pal(ui.ctx());
-        let (x, y, width, right) = (at.left(), at.top(), at.width(), at.right());
+        let row = |top: f32| Rect::from_min_size(pos2(at.left(), top), vec2(at.width(), ROW));
+        let mut y = at.top();
 
-        HEAD.paint(ui, pos2(x, y), &t().sensitivity, p.ink, width);
-        BODY.paint(ui, pos2(x, y + 30.0), &t().sensitivity_hint, p.soft, width);
-        self.sensitivity(ui, Rect::from_min_size(pos2(x, y + 56.0), vec2(width, 44.0)));
-
-        let row = |top: f32| Rect::from_min_size(pos2(x, top), vec2(width, 52.0));
-        self.device_row(ui, row(y + 112.0), Side::Microphone, layout.pane);
-        self.device_row(ui, row(y + 164.0), Side::Output, layout.pane);
-
-        let hearing = self.client.audio.hear_myself.load(Relaxed);
-        let text = if hearing { &t().stop_hearing } else { &t().hear_myself };
-        if button(ui, pos2(x, y + 228.0), text, Kind::Light).clicked() {
-            self.client.audio.hear_myself.store(!hearing, Relaxed);
+        let name = self.profile.settings.name.clone();
+        let path = self.profile.key_path().display().to_string();
+        let about = fill(&t().id_tooltip, &[("id", &self.id_text()), ("path", &path)]);
+        let response = self.plain_row(ui, row(y), &t().your_name, &name, 24.0);
+        Icon::Edit.paint(ui, pos2(at.right() - 8.0, y + ROW / 2.0), 16.0, p.soft);
+        if response.on_hover_text(about).clicked() {
+            self.open(Dialog::Name);
         }
+        y += STEP;
+        self.device_row(ui, row(y), Side::Microphone, pane);
+        y += STEP;
+        self.device_row(ui, row(y), Side::Output, pane);
+        y += STEP;
+        y = self.microphone_test(ui, view, row(y));
+        y = self.sensitivity_rows(ui, row(y), pane);
+        self.language_row(ui, row(y), pane);
+        y += STEP;
 
         let dark = ui.ctx().theme() == Theme::Dark;
-        HEAD.paint(ui, pos2(x, y + 292.0), &t().dark_mode, p.ink, width - 60.0);
-        if toggle(ui, pos2(right - 48.0, y + 292.0), dark, &t().dark_mode).clicked() {
+        BODY.paint(ui, pos2(at.left(), y + 6.0), &t().dark_mode, p.ink, at.width() - 60.0);
+        if toggle(ui, pos2(at.right() - 48.0, y + 6.0), dark, &t().dark_mode).clicked() {
             self.profile.settings.dark = Some(!dark);
             set_dark(ui.ctx(), Some(!dark));
             self.save();
         }
+        y += STEP + 4.0;
 
-        self.language_row(ui, row(y + 330.0), layout.pane);
-        self.account(ui, view, x, width, y + 400.0);
-        y + 456.0
+        let value = format!("{} ›", t().other_server);
+        let response = self.plain_row(ui, row(y), &t().advanced, &value, 0.0);
+        let at = format!("{}: {}", t().server_address, self.address);
+        if response.on_hover_text(at).clicked() {
+            self.open_address();
+        }
+        y + ROW
     }
 
-    /// The person's own shape reacts to the voice; clicking it copies the ID.
-    fn own_shape(&mut self, ui: &mut Ui, view: &View, at: eframe::egui::Pos2) {
-        let me = shape::of(&self.me());
-        shape::paint(ui, Id::unique("me in settings"), at, 48.0, me, self.own_voice(view));
-        let id = self.id_text();
-        let zone = Rect::from_center_size(at, vec2(56.0, 56.0));
-        let path = self.profile.key_path().display().to_string();
-        let response = clickable(ui, zone, "my ID", &t().copy_my_id)
-            .on_hover_text(fill(&t().id_tooltip, &[("id", &id), ("path", &path)]));
-        if response.clicked() {
-            ui.ctx().copy_text(id);
-            self.toast(t().id_copied.clone());
+    /// A label on the left and a value on the right, `inset` from the edge.
+    fn plain_row(&self, ui: &mut Ui, rect: Rect, label: &str, value: &str, inset: f32) -> Response {
+        let p = pal(ui.ctx());
+        let response = clickable(ui, rect, ("row", label), &format!("{label}: {value}"));
+        highlight(ui, &response, rect.expand2(vec2(10.0, 2.0)), 12, p.ink);
+        let y = rect.top() + 6.0;
+        let used = BODY.paint_right(ui, rect.right() - inset, y, value, p.soft, rect.width() * 0.6).width();
+        BODY.paint(ui, pos2(rect.left(), y), label, p.ink, rect.width() - used - inset - 12.0);
+        response
+    }
+
+    /// The button that opens the microphone, with what it is hearing. Returns where the next row goes.
+    fn microphone_test(&mut self, ui: &mut Ui, view: &View, rect: Rect) -> f32 {
+        let p = pal(ui.ctx());
+        let testing = self.client.audio.hear_myself.load(Relaxed);
+        let label = if testing { &t().stop_test } else { &t().test_microphone };
+        let button = Rect::from_min_size(rect.min, vec2(204.0, BUTTON));
+        if button_as(ui, button, "test the microphone", label, Kind::Light).clicked() {
+            if testing {
+                self.stop_test();
+            } else {
+                self.start_test(view);
+            }
+        }
+
+        let listening = testing || view.snapshot.current_group.is_some();
+        let level = if listening { self.level() } else { 0.0 };
+        let level = ui.ctx().animate_value_with_time(Id::unique("volume"), level, 0.08);
+        let full = (level * BARS as f32).round() as usize;
+        let left = button.right() + 14.0;
+        for i in 0..BARS {
+            let bar = Rect::from_min_size(pos2(left + 12.0 * i as f32, rect.top() + 13.0), vec2(8.0, 18.0));
+            ui.painter().rect_filled(bar, CornerRadius::same(3), if i < full { BLUE } else { p.ground });
+        }
+        if !testing {
+            return rect.top() + STEP + 8.0;
+        }
+        let text = if self.mic_problem().is_some() {
+            &t().no_microphone
+        } else if self.own_voice(view).speaking {
+            &t().hearing_you
+        } else {
+            &t().say_something
+        };
+        let after = left + 12.0 * BARS as f32 + 8.0;
+        let width = rect.right() - after;
+        if width >= SMALL.width(ui, text) {
+            SMALL.paint(ui, pos2(after, rect.top() + 12.0), text, p.ink, width);
+            rect.top() + STEP + 8.0
+        } else {
+            // A narrow window says it under the button.
+            SMALL.paint(ui, pos2(rect.left(), button.bottom() + 6.0), text, p.ink, rect.width());
+            rect.top() + STEP + 34.0
         }
     }
 
-    /// Name and address: the design does not show them, but they still need a place.
-    fn account(&mut self, ui: &mut Ui, view: &View, x: f32, width: f32, y: f32) {
-        if self.profile.settings.name.is_empty() {
-            return;
+    fn start_test(&mut self, view: &View) {
+        // In a call the microphone is already open.
+        if view.snapshot.current_group.is_none() && self.preview.is_none() {
+            match self.client.preview() {
+                Ok(engine) => self.preview = Some(engine),
+                Err(e) => {
+                    self.toast(fill(&t().sound_failed, &[("error", &format!("{e:#}"))]));
+                    return;
+                }
+            }
         }
-        if !self.editing_name {
-            let name = button(ui, pos2(x, y), &t().change_name, Kind::Text);
-            if name.clicked() {
-                self.editing_name = true;
-                self.name = self.profile.settings.name.clone();
+        self.client.audio.hear_myself.store(true, Relaxed);
+    }
+
+    /// Closes the microphone opened for the test.
+    pub fn stop_test(&mut self) {
+        self.preview = None;
+        self.client.audio.hear_myself.store(false, Relaxed);
+    }
+
+    fn cut(&self) -> Cut {
+        let gate = self.profile.settings.gate;
+        if self.manual_gate || (gate != 0.0 && gate != DEFAULT_GATE) {
+            Cut::Manual
+        } else if gate == 0.0 {
+            Cut::All
+        } else {
+            Cut::Auto
+        }
+    }
+
+    fn set_gate(&mut self, gate: f32) {
+        self.profile.settings.gate = gate;
+        self.client.audio.set_gate(gate);
+    }
+
+    /// The sensitivity and, when set by hand, its slider. Returns where the next row goes.
+    fn sensitivity_rows(&mut self, ui: &mut Ui, rect: Rect, pane: Rect) -> f32 {
+        let cut = self.cut();
+        let choice = Choice {
+            side: Side::Sensitivity,
+            label: t().sensitivity.clone(),
+            current: cut.label().to_owned(),
+            options: [Cut::Auto, Cut::All, Cut::Manual]
+                .map(|c| (Some(c.code().to_owned()), c.label().to_owned()))
+                .into(),
+            selected: Some(cut.code().to_owned()),
+        };
+        if let Some(Some(code)) = self.choice_row(ui, rect, pane, &choice) {
+            self.manual_gate = code == Cut::Manual.code();
+            match code.as_str() {
+                "auto" => self.set_gate(DEFAULT_GATE),
+                "all" => self.set_gate(0.0),
+                _ => {}
             }
-            // Before connecting, the address screen is already there to change it.
-            if !matches!(view.status, Status::Online | Status::Reconnecting { .. }) {
-                return;
-            }
-            let at = pos2(name.rect.right() + 28.0, y);
-            let address = button(ui, at, &t().change_address, Kind::Text)
-                .on_hover_text(fill(&t().you_are_at, &[("address", &self.address)]));
-            if address.clicked() {
-                self.go(Screen::Home);
-                self.client.disconnect();
-            }
-            return;
+            self.save();
+        }
+        if self.cut() != Cut::Manual {
+            return rect.top() + STEP;
         }
         let p = pal(ui.ctx());
-        let save_width = button_width(ui, &t().save);
-        let width = width.min(360.0);
-        let field = Rect::from_min_size(pos2(x, y - 4.0), vec2(width - save_width - 12.0, 52.0));
-        ui.painter().rect_filled(field, CornerRadius::same(14), p.ground);
-        let text = Rect::from_min_size(field.min + vec2(16.0, 12.0), vec2(field.width() - 32.0, HEAD.line_height()));
-        let focus = ui.memory(|m| m.focused().is_none());
-        let spec = FieldSpec {
-            id: "name",
-            label: &t().what_to_call_you,
-            hint: &t().your_name,
-            limit: MAX_NAME_CHARS,
-            focus,
-            align: Align::Min,
-        };
-        let entered = edit(ui, text, &mut self.name, HEAD, &spec);
-        let save = button(ui, pos2(field.right() + 12.0, y), &t().save, Kind::Full);
-        if (save.clicked() || entered) && self.save_name() {
-            // Also reaches a connection still being made or remade.
-            self.client.send(ClientMsg::SetName(self.name.clone()));
-            self.editing_name = false;
-            // A call keeps the name each one came in with: it is part of their key.
-            let in_call = view.snapshot.current_group.is_some();
-            self.toast(if in_call { &t().name_changed_in_call } else { &t().name_changed }.clone());
-        }
+        self.slider(ui, Rect::from_min_size(pos2(rect.left(), rect.top() + STEP), vec2(rect.width(), 32.0)));
+        let hint = SMALL.layout(ui, &t().sensitivity_hint, p.soft, rect.width(), 2);
+        let height = hint.size().y;
+        ui.painter().galley(pos2(rect.left(), rect.top() + STEP + 34.0), hint, p.soft);
+        rect.top() + STEP + 34.0 + height + 14.0
     }
 
-    /// Outside a call, opens the devices just for this screen, and keeps their list up to date.
-    fn listen(&mut self, in_call: bool) {
+    /// The blue bar is the voice right now; the mark is the cut-off.
+    fn slider(&mut self, ui: &mut Ui, area: Rect) {
+        let p = pal(ui.ctx());
+        let id = Id::unique("cut-off");
+        let response = ui.interact(area, id, Sense::click_and_drag()).on_hover_cursor(CursorIcon::PointingHand);
+        let mut position = meter(self.profile.settings.gate);
+        response.widget_info(|| WidgetInfo::slider(true, f64::from(position), &t().sensitivity));
+        let before = position;
+        if (response.dragged() || response.clicked())
+            && let Some(at) = response.interact_pointer_pos()
+        {
+            position = (at.x - area.left()) / area.width();
+        }
+        if self.menu.is_none() && self.dialog.is_none() {
+            let step = |key| ui.input(|i| i.num_presses(key)) as f32 * 0.02;
+            position += step(Key::ArrowRight) + step(Key::ArrowUp) - step(Key::ArrowLeft) - step(Key::ArrowDown);
+        }
+        if position != before {
+            // Dragged to the start, it still counts as set by hand.
+            self.manual_gate = true;
+            position = position.clamp(0.0, 0.95);
+            self.set_gate(position * position * LEVEL_MAX);
+        }
+        if response.drag_stopped() || (position != before && !response.dragged()) {
+            self.save();
+        }
+
+        let track = Rect::from_min_size(pos2(area.left(), area.center().y - 6.0), vec2(area.width(), 12.0));
+        ui.painter().rect_filled(track, CornerRadius::same(6), p.ground);
+        let level = if self.client.audio.hear_myself.load(Relaxed) { self.level() } else { 0.0 };
+        if level > 0.01 {
+            let fill = Rect::from_min_size(track.min, vec2((level * track.width()).max(12.0), 12.0));
+            ui.painter().rect_filled(fill, CornerRadius::same(6), BLUE);
+        }
+        let x = (track.left() + position * track.width()).clamp(track.left() + 14.0, track.right() - 14.0);
+        let knob = pos2(x, track.center().y);
+        if response.has_focus() || response.dragged() {
+            ui.painter().circle_filled(knob, 18.0, p.ink.gamma_multiply(0.1));
+        }
+        ui.painter().circle(knob, 12.0, p.paper, Stroke::new(2.0, p.ink));
+    }
+
+    /// Keeps the list of devices up to date while the settings are on screen.
+    fn scan_devices(&mut self) {
         #[cfg(feature = "demo")]
         if self.demo.is_some() {
             return;
-        }
-        if in_call {
-            self.preview = None;
-        } else if self.preview.is_none() {
-            match self.client.preview() {
-                Ok(engine) => self.preview = Some(engine),
-                Err(e) => self.toast(fill(&t().sound_failed, &[("error", &format!("{e:#}"))])),
-            }
         }
         if let Some(scan) = &self.scan {
             match scan.try_recv() {
@@ -187,47 +331,6 @@ impl App {
             self.scan = Some(rx);
             self.scan_at = Some(Instant::now());
         }
-    }
-
-    /// The blue bar is the voice right now; the mark is the cut-off.
-    fn sensitivity(&mut self, ui: &mut Ui, area: Rect) {
-        let p = pal(ui.ctx());
-        let id = Id::unique("cut-off");
-        let response = ui.interact(area, id, Sense::click_and_drag()).on_hover_cursor(CursorIcon::PointingHand);
-        let mut position = meter(self.profile.settings.gate);
-        response.widget_info(|| WidgetInfo::slider(true, f64::from(position), &t().sensitivity));
-        let before = position;
-        if (response.dragged() || response.clicked())
-            && let Some(at) = response.interact_pointer_pos()
-        {
-            position = (at.x - area.left()) / area.width();
-        }
-        if self.menu.is_none() && !ui.ctx().egui_wants_keyboard_input() {
-            let step = |key| ui.input(|i| i.num_presses(key)) as f32 * 0.02;
-            position += step(Key::ArrowRight) + step(Key::ArrowUp) - step(Key::ArrowLeft) - step(Key::ArrowDown);
-        }
-        if position != before {
-            position = position.clamp(0.0, 0.95);
-            self.profile.settings.gate = position * position * LEVEL_MAX;
-            self.client.audio.set_gate(self.profile.settings.gate);
-        }
-        if response.drag_stopped() || (position != before && !response.dragged()) {
-            self.save();
-        }
-
-        let track = Rect::from_min_size(pos2(area.left(), area.top() + 16.0), vec2(area.width(), 12.0));
-        ui.painter().rect_filled(track, CornerRadius::same(6), p.ground);
-        let level = ui.ctx().animate_value_with_time(id.with("volume"), self.level(), 0.08);
-        if level > 0.01 {
-            let fill = Rect::from_min_size(track.min, vec2((level * track.width()).max(12.0), 12.0));
-            ui.painter().rect_filled(fill, CornerRadius::same(6), BLUE);
-        }
-        let x = (track.left() + position * track.width()).clamp(track.left() + 14.0, track.right() - 14.0);
-        let knob = pos2(x, track.center().y);
-        if response.has_focus() || response.dragged() {
-            ui.painter().circle_filled(knob, 20.0, p.ink.gamma_multiply(0.1));
-        }
-        ui.painter().circle(knob, 13.0, p.paper, Stroke::new(2.0, p.ink));
     }
 
     fn device_row(&mut self, ui: &mut Ui, rect: Rect, side: Side, pane: Rect) {
@@ -290,13 +393,8 @@ impl App {
     fn choice_row(&mut self, ui: &mut Ui, rect: Rect, pane: Rect, choice: &Choice) -> Option<Option<String>> {
         let p = pal(ui.ctx());
         let Choice { side, label, current, options, selected } = choice;
-        let row = clickable(ui, rect, ("choice", label.as_str()), &format!("{label}: {current}"));
-        highlight(ui, &row, rect.expand2(vec2(12.0, 0.0)), 14, p.ink);
-        let y = rect.center().y;
-        HEAD.paint(ui, pos2(rect.left(), y - HEAD.line_height() / 2.0), label, p.ink, rect.width() * 0.5);
-        Icon::Down.paint(ui, pos2(rect.right() - 8.0, y), 16.0, p.soft);
-        let at = y - BODY.line_height() / 2.0;
-        BODY.paint_right(ui, rect.right() - 24.0, at, current, p.soft, rect.width() * 0.45);
+        let row = self.plain_row(ui, rect, label, current, 20.0);
+        Icon::Down.paint(ui, pos2(rect.right() - 7.0, rect.center().y), 14.0, p.soft);
 
         if self.menu != Some(*side) {
             if row.clicked() {
@@ -311,7 +409,7 @@ impl App {
         let size = vec2(rect.width().min(360.0), OPTION * shown as f32 + 16.0);
         let below = rect.bottom() + 4.0;
         let top = if below + size.y <= pane.bottom() - 8.0 { below } else { rect.top() - 4.0 - size.y };
-        let menu = Rect::from_min_size(pos2(rect.right() - size.x, top), size);
+        let menu = Rect::from_min_size(pos2(rect.right() - size.x, top.max(pane.top() + 8.0)), size);
         let mut picked = None;
         let mut play = false;
         Area::new(Id::unique("options")).order(Order::Foreground).fixed_pos(menu.min).show(ui.ctx(), |ui| {

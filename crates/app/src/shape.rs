@@ -46,6 +46,12 @@ pub fn of(user: &[u8]) -> usize {
     ((h >> 32) % OUTLINES.len() as u64) as usize
 }
 
+/// The side of the shape inside a box of side `side` of the design, which leaves
+/// room around it for the echo of someone speaking.
+pub fn in_box(side: f32) -> f32 {
+    side * 0.62
+}
+
 /// Draws the shape in a box of side `size` centered on `center`.
 pub fn paint(ui: &Ui, id: Id, center: Pos2, size: f32, shape: usize, voice: Voice) {
     if !ui.clip_rect().expand(size).contains(center) {

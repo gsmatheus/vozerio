@@ -43,12 +43,17 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       RUSTFLAGS: ${{ matrix.rustflags }}
+      # The server the app connects to without asking. Set as a repository variable.
+      VOZERIO_DEFAULT_SERVER: ${{ vars.VOZERIO_DEFAULT_SERVER }}
     steps:
       - uses: actions/checkout@v7
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y cmake pkg-config libasound2-dev
       - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - uses: Swatinem/rust-cache@v2
+      - if: env.VOZERIO_DEFAULT_SERVER == ''
+        shell: bash
+        run: echo "::warning::No VOZERIO_DEFAULT_SERVER variable, so the app will ask for the server address on first use."
       - run: cargo build --release --locked -p vozerio -p vozerio-server
       - if: runner.os == 'Linux'
         run: |
