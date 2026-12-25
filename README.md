@@ -12,6 +12,19 @@ Cada versão tem os programas prontos para Linux e Windows na página de
 pode avisar que não conhece o programa, porque ele ainda não é assinado: clique em "Mais informações"
 e em "Executar assim mesmo".
 
+## Quando o app não abre
+
+Cada abertura grava um registro, e o da vez anterior fica ao lado como `vozerio-anterior.log`:
+
+- Windows: `%APPDATA%\vozerio\logs\vozerio.log` (cole o caminho no Explorer)
+- Linux: `~/.config/vozerio/logs/vozerio.log`
+
+No Windows, um erro que impede a abertura também aparece numa caixa na tela. Se o arquivo nem for
+criado, o programa não chegou a rodar: confira o antivírus, o SmartScreen e o Visualizador de Eventos.
+
+Se o OpenGL não abrir no Windows (máquina virtual, acesso remoto), o app reabre sozinho com DirectX,
+com os cantos retos. Para forçar esse caminho, defina `VOZERIO_DIRECTX=1`.
+
 ## Rodar pelo código
 
 Precisa de Rust 1.95 ou mais novo, `cmake` e um compilador C. No Ubuntu/Zorin/Debian:

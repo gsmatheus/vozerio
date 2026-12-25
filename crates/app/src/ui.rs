@@ -7,7 +7,7 @@ use eframe::egui::{
 };
 use std::{
     collections::{BTreeSet, HashMap},
-    sync::{atomic::Ordering::Relaxed, mpsc},
+    sync::{Once, atomic::Ordering::Relaxed, mpsc},
     time::{Duration, Instant},
 };
 use vozerio_client_core::{
@@ -90,6 +90,8 @@ pub struct Layout {
 }
 
 pub struct App {
+    /// A janela não saiu transparente (DirectX no Windows).
+    pub opaque: bool,
     pub profile: Profile,
     pub client: Client,
     screen: Screen,
@@ -134,6 +136,7 @@ impl App {
         client.audio.choose_devices(settings.microphone.clone(), settings.speaker.clone());
         #[cfg_attr(not(feature = "demo"), expect(unused_mut))]
         let mut app = Self {
+            opaque: false,
             name: settings.name.clone(),
             address: settings.server.clone(),
             profile,
@@ -636,11 +639,18 @@ impl App {
 
 impl eframe::App for App {
     /// A janela é transparente para os cantos poderem ser redondos.
-    fn clear_color(&self, _: &Visuals) -> [f32; 4] {
-        [0.0; 4]
+    fn clear_color(&self, visuals: &Visuals) -> [f32; 4] {
+        // Sem transparência, os cantos levam a cor do fundo em vez de ficarem pretos.
+        if !self.opaque {
+            return [0.0; 4];
+        }
+        let palette = if visuals.dark_mode { DARK } else { LIGHT };
+        palette.paper.to_normalized_gamma_f32()
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        static SHOWN: Once = Once::new();
+        SHOWN.call_once(|| tracing::info!("primeira tela desenhada"));
         let view = self.view();
         self.follow(&view);
         CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {

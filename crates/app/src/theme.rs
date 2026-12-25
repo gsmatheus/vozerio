@@ -26,7 +26,7 @@ pub struct Palette {
     pub line: Color32,
 }
 
-const LIGHT: Palette = Palette {
+pub const LIGHT: Palette = Palette {
     ink: Color32::from_rgb(0x1B, 0x1E, 0x24),
     soft: Color32::from_rgb(0x65, 0x6B, 0x76),
     paper: Color32::WHITE,
@@ -34,7 +34,7 @@ const LIGHT: Palette = Palette {
     line: Color32::from_rgb(0xDC, 0xDF, 0xE4),
 };
 
-const DARK: Palette = Palette {
+pub const DARK: Palette = Palette {
     ink: Color32::from_rgb(0xEC, 0xEE, 0xF2),
     soft: Color32::from_rgb(0xA3, 0xAA, 0xB6),
     paper: Color32::from_rgb(0x15, 0x18, 0x1E),

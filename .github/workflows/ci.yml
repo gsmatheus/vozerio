@@ -27,3 +27,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets --features vozerio/demo --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # Abre o app num Windows de verdade e mostra o registro. Não barra a release: a máquina do
+      # GitHub não tem placa de vídeo, então serve para ler o que aconteceu.
+      - if: runner.os == 'Windows'
+        name: O app abre no Windows?
+        continue-on-error: true
+        shell: pwsh
+        env:
+          VOZERIO_HOME: ${{ runner.temp }}\vozerio
+          VOZERIO_NO_DIALOG: "1"
+        run: |
+          cargo build --release --locked -p vozerio
+          Start-Process target\release\vozerio.exe
+          Start-Sleep 25
+          $aberto = Get-Process vozerio -ErrorAction SilentlyContinue
+          $aberto | Stop-Process -Force
+          Get-Content "$env:VOZERIO_HOME\logs\vozerio.log" -ErrorAction SilentlyContinue
+          if (-not $aberto) { throw "o app fechou sozinho" }
