@@ -279,7 +279,7 @@ impl Hub {
                 session.name = name;
                 servers = inner.store.servers_of(&user)?;
             }
-            ClientMsg::CreateServer { name, color } => {
+            ClientMsg::CreateServer { name, color, key } => {
                 let name = clean_name(&name)?;
                 if inner.store.server_count()? >= self.gate.limits.servers {
                     return Err(Refusal::NoNewServers.into());
@@ -287,9 +287,9 @@ impl Hub {
                 if !self.gate.new_server(session.ip) {
                     return Err(Refusal::TooManyNewServers.into());
                 }
-                servers.push(inner.store.create_server(&user, &name, color)?);
+                servers.push(inner.store.create_server(&user, &name, color, &key)?);
             }
-            ClientMsg::JoinServer { invite } => servers.push(inner.store.join_server(&user, &invite)?),
+            ClientMsg::JoinServer { lookup } => servers.push(inner.store.join_server(&user, &lookup)?),
             // Having left nothing, nobody needs a new state.
             ClientMsg::LeaveServer(id) => servers.extend(inner.store.leave_server(&user, id)?.then_some(id)),
             ClientMsg::DeleteServer(id) => {
@@ -298,9 +298,23 @@ impl Hub {
                 users.extend(members);
             }
             // The loop below takes the removed person out of any call, which changes its keys.
-            ClientMsg::RemoveMember { server, user: target } => {
-                inner.store.remove_member(&user, server, &target)?;
+            ClientMsg::RemoveMember { server, user: target, key } => {
+                inner.store.remove_member(&user, server, &target, &key)?;
                 users.push(target);
+                servers.push(server);
+                end_calls(inner, server)?;
+            }
+            ClientMsg::Rekey { server, key } => {
+                inner.store.rekey(&user, server, &key)?;
+                servers.push(server);
+                end_calls(inner, server)?;
+            }
+            ClientMsg::Prove { server, epoch, mac } => {
+                inner.store.prove(&user, server, epoch, &mac)?;
+                servers.push(server);
+            }
+            ClientMsg::Grant { server, epoch, grants } => {
+                inner.store.grant(&user, server, epoch, &grants)?;
                 servers.push(server);
             }
             ClientMsg::CreateGroup { server, name } => {
@@ -454,6 +468,19 @@ impl Hub {
             let _ = listener.send_datagram(out.clone());
         }
     }
+}
+
+/// Ends the calls of a server whose key changed: nobody may go on with the old one.
+fn end_calls(inner: &mut Inner, server: ServerId) -> Result<()> {
+    for session in inner.sessions.values_mut() {
+        if let Some(group) = session.group
+            && inner.store.group_server(group)? == Some(server)
+        {
+            session.group = None;
+            inner.calls.remove(&group);
+        }
+    }
+    Ok(())
 }
 
 /// Delivers key messages. Whoever is not reading them loses the connection.

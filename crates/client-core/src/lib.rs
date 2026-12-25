@@ -4,12 +4,13 @@ pub mod audio;
 pub mod client;
 pub mod e2ee;
 pub mod invite;
-mod keys;
 pub mod jitter;
+mod keys;
+mod membership;
 pub mod net;
 pub mod profile;
+mod vault;
 
 pub use client::{Client, JoinError, Notice, Status, View};
-pub use invite::Invite;
 pub use net::Failure;
 pub use profile::{Language, Profile};

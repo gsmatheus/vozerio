@@ -22,7 +22,8 @@ The interface comes in English (default) and Brazilian Portuguese.
 ## Features
 
 - **No account.** Your computer creates a unique ID on first launch. There is no e-mail, phone number or password.
-- **Servers and groups.** Create a server, invite friends by copying its invite and split them into voice groups.
+- **Servers and groups.** Create a server, invite friends with a short code like `K7QF-2MXR-9TDW` and split
+  them into voice groups.
 - **End-to-end encrypted calls.** The server relays the voice but cannot listen to it.
 - **See who is talking.** Everyone gets a shape drawn from their ID, the same on every computer.
   Filled means the microphone is open, ripples mean they are speaking, and an outline means muted.
@@ -30,7 +31,8 @@ The interface comes in English (default) and Brazilian Portuguese.
 - **Mini window.** Shrink the call to a small floating bar that asks to stay on top of other windows.
 - **Settings from anywhere.** The gear in the window bar, even before connecting: microphone, output,
   noise threshold, hearing your own voice, theme and language.
-- **Remove people.** The owner of a server can take someone out, which also replaces the invite.
+- **Remove people.** The owner of a server can take someone out, which also changes the invite code. Everyone
+  else carries on without doing anything.
 - **Light and dark themes**, with a layout that adapts from a narrow strip to a wide window.
 - **Reconnects by itself** when the server restarts or the network drops.
 
@@ -172,12 +174,10 @@ Run a single copy of the service: the database and the calls live inside it.
 
 </details>
 
-App and server must be on the same version: 0.0.3 speaks a new protocol, so update both together. When
-updating, restart the server: old data is converted automatically. After updating from 0.0.2 or older
-(without encryption), the owner of each server copies the invite again and every member pastes it once
+App and server must be on the same version: 0.0.4 speaks a new protocol, so update both together. When
+updating, restart the server: old data is converted automatically. Invites from before stop working: the
+owner of each server connects first, which creates its new code, and every member pastes that code once
 under "Create or join".
-
-The same goes after removing someone: the invite is replaced, and everyone who stays pastes the new one.
 
 ## How it works
 
@@ -204,9 +204,12 @@ flowchart LR
 - **End-to-end encryption:** each call is an [MLS](https://www.rfc-editor.org/rfc/rfc9420) group, and
   every frame is encrypted with [SFrame](https://www.rfc-editor.org/rfc/rfc9605). Keys change whenever
   someone joins or leaves. The list of people in a call comes from the key group, not from the server.
-- **The invite is a secret:** besides the code the server knows, it carries a 128-bit key that never
-  leaves your computers, and the server's certificate fingerprint. Without it nobody joins a call, not
-  even whoever runs the server. Send it only to people you want to hear you.
+- **Invite code:** 12 characters, used only to get in. With Argon2id the app turns it into a lookup the
+  server can match and a key that opens an envelope holding the server's key. The server never receives
+  the code. Send it only to people you want to hear you.
+- **Server key:** a random 128-bit key that the owner's app makes and nobody types. Without it nobody
+  joins a call, not even whoever runs the server. When the owner removes someone or asks for a new code,
+  their app makes a new key and sends it to each remaining member, encrypted to their ID.
 - **Connection:** app and server talk over TLS 1.3. The app remembers the certificate on first
   connection and refuses it if it changes.
 - **Abuse limits:** the server limits connections, new IDs and new servers per address and in total.
@@ -218,8 +221,13 @@ flowchart LR
 - No echo cancellation: use headphones.
 - The server still knows who is in each group, their IP addresses, when they speak, and the names of
   servers and groups. It can drop or delay a call, but not listen to it.
-- There is no ban list: someone who was removed can come back if they are given the new invite.
-- Removing someone goes through the server, so a dishonest server could pretend to have done it.
+- There is no ban list: someone who was removed can come back if they are given the new code.
+- Removing someone goes through the server, so a dishonest server could pretend to have done it. The
+  removed person still gets none of the new keys.
+- A new key reaches the others only while the owner's app is connected.
+- Whoever runs the server can try to guess a code from the envelope it stores. There are about 8×10¹⁷
+  codes and each try costs 64 MiB of memory, but change the code if you think it leaked.
+- A member who has the current code, working with a dishonest server, could hand newcomers a false key.
 - Networks that block UDP cannot connect.
 - The mini window cannot stay on top on Wayland.
 - There is no macOS build.
@@ -234,7 +242,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets --features vozerio/demo -- -D warnings
 ```
 
-To open a screen with sample data and no server, use `demo` mode. Numbers 1 to 16 are screens,
+To open a screen with sample data and no server, use `demo` mode. Numbers 1 to 17 are screens,
 `100 + N` is a call with N more people and `200` is a full home screen. Add `VOZERIO_DARK=1` for the
 dark theme or `VOZERIO_LANG=pt-BR` for Portuguese:
 

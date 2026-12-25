@@ -51,6 +51,16 @@ pub async fn send(link: &mut Link, msg: ClientMsg) {
     write_msg(&mut link.send, &msg).await.unwrap();
 }
 
+/// A request for a new server, with a key that is just bytes to the server, and what joins it.
+pub fn new_server() -> (ClientMsg, LookupId) {
+    static MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let mut lookup = LookupId::default();
+    lookup[..4].copy_from_slice(&MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_be_bytes());
+    let invitation = Invitation { lookup, envelope: vec![0; 90] };
+    let key = Rekey { space: [1; 16], epoch: 1, invitation };
+    (ClientMsg::CreateServer { name: "Home".into(), color: ServerColor::Ipe, key }, lookup)
+}
+
 pub fn enter(group: GroupId) -> ClientMsg {
     ClientMsg::EnterGroup { group, attempt: 1, join: Vec::new() }
 }

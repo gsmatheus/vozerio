@@ -4,18 +4,21 @@
 use crate::{
     audio::{AudioShared, Engine},
     e2ee::{Call, Commit, mixer_id},
-    invite::{self, Invite, Vault},
+    invite::{self, CodeKeys},
     keys::Keys,
+    membership::{self, Todo},
     net::{self, ConnectError, Failure, Link},
+    vault::Vault,
 };
 use anyhow::Result;
 use ed25519_dalek::SigningKey;
 use std::{
+    collections::{HashSet, VecDeque},
     path::Path,
     sync::{Arc, Mutex, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, channel, unbounded_channel};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, WeakUnboundedSender, channel, unbounded_channel};
 use vozerio_protocol::*;
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -37,10 +40,10 @@ pub enum Status {
 pub enum Notice {
     /// The server turned a request down.
     Refused(Refusal),
-    /// There is no secret for this server on this computer: the full invite is needed.
-    NeedFullInvite,
-    /// The server's invite was replaced, so the call made with the old one was closed.
-    InviteChanged,
+    /// The server's key is not on this computer and did not arrive: the invite code is needed.
+    NeedInvite,
+    /// A key could not be made or saved.
+    CannotStore,
     CryptoSetup,
     CryptoMismatch,
     CallNoAnswer,
@@ -53,8 +56,6 @@ pub enum Notice {
 pub enum JoinError {
     Incomplete,
     NotConnected,
-    OtherServer,
-    CannotStore,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -72,6 +73,8 @@ pub struct View {
     pub secured: bool,
     /// Address and fingerprint to remember.
     pub fingerprint: Option<(String, String)>,
+    /// The server the last code led to, until the screen takes it.
+    pub joined: Option<ServerId>,
 }
 
 enum Command {
@@ -80,6 +83,26 @@ enum Command {
     RetryNow,
     Enter(GroupId),
     Send(ClientMsg),
+    /// Made on another thread for the server with this fingerprint: dropped if that is not where the app
+    /// is any more.
+    SendFor(String, ClientMsg),
+    Join(String, CodeKeys),
+    Tell(Notice),
+}
+
+/// Making and opening keys takes long on purpose, so it happens away from the screen and the network.
+fn off_thread(commands: UnboundedSender<Command>, job: impl FnOnce() -> Result<Command> + Send + 'static) {
+    let run = move || {
+        let command = job().unwrap_or_else(|e| {
+            tracing::warn!("server key: {e:#}");
+            Command::Tell(Notice::CannotStore)
+        });
+        // Only fails while the app closes.
+        let _ = commands.send(command);
+    };
+    if let Err(e) = std::thread::Builder::new().name("vozerio-keys".into()).spawn(run) {
+        tracing::warn!("server key: {e}");
+    }
 }
 
 #[derive(Clone)]
@@ -90,6 +113,7 @@ struct Target {
 }
 
 pub struct Client {
+    key: SigningKey,
     commands: UnboundedSender<Command>,
     view: Arc<Mutex<View>>,
     vault: Arc<Mutex<Vault>>,
@@ -97,7 +121,7 @@ pub struct Client {
 }
 
 impl Client {
-    /// `dir` holds the invite secrets. `changed` is called, from another thread, whenever the screen
+    /// `dir` holds the server keys. `changed` is called, from another thread, whenever the screen
     /// needs to be redrawn.
     pub fn start(key: SigningKey, dir: &Path, changed: impl Fn() + Send + Sync + 'static) -> Result<Self> {
         let (commands, rx) = unbounded_channel();
@@ -105,7 +129,8 @@ impl Client {
         let view = Arc::new(Mutex::new(View::default()));
         let audio = Arc::new(AudioShared::default());
         let worker = Worker {
-            key,
+            key: key.clone(),
+            commands: commands.downgrade(),
             view: view.clone(),
             vault: vault.clone(),
             audio: audio.clone(),
@@ -116,7 +141,7 @@ impl Client {
         std::thread::Builder::new()
             .name("vozerio-net".into())
             .spawn(move || runtime.block_on(worker.run()))?;
-        Ok(Self { commands, view, vault, audio })
+        Ok(Self { key, commands, view, vault, audio })
     }
 
     pub fn view(&self) -> View {
@@ -145,30 +170,69 @@ impl Client {
         self.command(Command::Send(msg));
     }
 
-    /// Joins a server with the full invite. The secret stays here; only the code is sent, and it is
-    /// what comes back.
-    pub fn join(&self, invite: &str) -> Result<String, JoinError> {
-        let invite = Invite::parse(invite).ok_or(JoinError::Incomplete)?;
-        let Some((_, fingerprint)) = self.view().fingerprint else {
-            return Err(JoinError::NotConnected);
-        };
-        if !invite.is_for(&fingerprint) {
-            return Err(JoinError::OtherServer);
-        }
-        let scope = invite::scope(&fingerprint, &invite.code);
-        self.vault.lock().unwrap().put(&scope, invite.secret).map_err(|e| {
-            tracing::warn!("could not store the invite: {e:#}");
-            JoinError::CannotStore
-        })?;
-        self.send(ClientMsg::JoinServer { invite: invite.code.clone() });
-        Ok(invite.code)
+    /// Joins a server with its invite code. The code stays here: the server only gets what it leads to.
+    /// `View::joined` tells which server it was.
+    pub fn join(&self, code: &str) -> Result<(), JoinError> {
+        let code = invite::parse_code(code).ok_or(JoinError::Incomplete)?;
+        let fingerprint = self.fingerprint().ok_or(JoinError::NotConnected)?;
+        off_thread(self.commands.clone(), move || {
+            let keys = CodeKeys::derive(&code, &fingerprint)?;
+            Ok(Command::Join(fingerprint, keys))
+        });
+        Ok(())
     }
 
-    /// A server's full invite, if this computer has its secret.
-    pub fn invite_for(&self, server: &ServerInfo) -> Option<String> {
-        let (_, fingerprint) = self.view().fingerprint?;
-        let secret = self.vault.lock().unwrap().get(&invite::scope(&fingerprint, &server.invite))?;
-        Some(Invite::new(&server.invite, secret, &fingerprint)?.text())
+    pub fn take_joined(&self) -> Option<ServerId> {
+        self.view.lock().unwrap().joined.take()
+    }
+
+    pub fn create_server(&self, name: &str, color: ServerColor) {
+        let Some(fingerprint) = self.fingerprint() else { return };
+        let (me, vault, name) = (self.key.clone(), self.vault.clone(), name.to_owned());
+        off_thread(self.commands.clone(), move || {
+            let key = membership::new_key(&vault, &me, &fingerprint, invite::random()?, 1, None)?;
+            Ok(Command::SendFor(fingerprint, ClientMsg::CreateServer { name, color, key }))
+        });
+    }
+
+    /// Takes someone out. The key and the code change, and whoever stays gets the new ones.
+    pub fn remove_member(&self, server: ServerId, user: UserId) {
+        self.change_key(server, Some(user));
+    }
+
+    /// Replaces the invite code, so the old one stops working.
+    pub fn new_code(&self, server: ServerId) {
+        self.change_key(server, None);
+    }
+
+    fn change_key(&self, server: ServerId, removing: Option<UserId>) {
+        let Some(fingerprint) = self.fingerprint() else { return };
+        let access = self.view().snapshot.servers.into_iter().find(|s| s.id == server).map(|s| s.access);
+        let Some(access) = access else { return };
+        let (me, vault) = (self.key.clone(), self.vault.clone());
+        off_thread(self.commands.clone(), move || {
+            let (space, epoch) = match access {
+                Some(a) => (a.space, a.epoch + 1),
+                None => (invite::random()?, 1),
+            };
+            let key = membership::new_key(&vault, &me, &fingerprint, space, epoch, removing)?;
+            let msg = match removing {
+                Some(user) => ClientMsg::RemoveMember { server, user, key },
+                None => ClientMsg::Rekey { server, key },
+            };
+            Ok(Command::SendFor(fingerprint, msg))
+        });
+    }
+
+    /// A server's invite code, if this computer has its current key.
+    pub fn code_for(&self, server: &ServerInfo) -> Option<String> {
+        let fingerprint = self.fingerprint()?;
+        let (_, key) = membership::current(&self.vault.lock().unwrap(), &fingerprint, server)?;
+        Some(invite::code_text(&key.code))
+    }
+
+    fn fingerprint(&self) -> Option<String> {
+        Some(self.view.lock().unwrap().fingerprint.as_ref()?.1.clone())
     }
 
     pub fn enter_group(&self, group: GroupId) {
@@ -193,6 +257,8 @@ impl Client {
 
 struct Worker {
     key: SigningKey,
+    /// Weak, so that the channel still closes with the app.
+    commands: WeakUnboundedSender<Command>,
     view: Arc<Mutex<View>>,
     vault: Arc<Mutex<Vault>>,
     audio: Arc<AudioShared>,
@@ -231,19 +297,19 @@ impl Worker {
 
     /// Publishes the screen. The call shown is the one the person asked for, and the list of who is
     /// listening comes from the keys, not the server: nobody shows up without holding them, and nobody
-    /// who holds them is hidden.
-    fn show(&self, keys: &Keys, seen: &Seen, speaker: SpeakerId) {
+    /// who holds them is hidden. `resuming` is a call closed by a change of key, about to be rejoined.
+    fn show(&self, keys: &Keys, seen: &Seen, speaker: SpeakerId, resuming: Option<GroupId>) {
         let mut snapshot = seen.snapshot.clone();
         let call = keys.active().filter(|c| Some(c.group) == snapshot.current_group);
-        snapshot.current_group = call.map(|c| c.group);
+        snapshot.current_group = call.map(|c| c.group).or(resuming);
         let secured = call.is_some_and(Call::is_ready);
         let me = self.key.verifying_key().to_bytes();
         let mut my_speaker = speaker;
-        if let Some(call) = call {
-            let group = snapshot.servers.iter_mut().flat_map(|s| &mut s.groups).find(|g| g.id == call.group);
+        if let Some(current) = snapshot.current_group {
+            let group = snapshot.servers.iter_mut().flat_map(|s| &mut s.groups).find(|g| g.id == current);
             if let Some(group) = group {
                 let listed = std::mem::take(&mut group.participants);
-                if secured {
+                if let Some(call) = call.filter(|_| secured) {
                     my_speaker = mixer_id(&me);
                     group.participants = call
                         .people()
@@ -278,20 +344,70 @@ impl Worker {
         self.update(|v| v.notice = Some(notice));
     }
 
-    /// Whoever creates a server generates its secret; the others get it in the invite.
-    fn keep_own_secrets(&self, snapshot: &Snapshot, fingerprint: &str) {
-        let mut vault = self.vault.lock().unwrap();
-        for server in snapshot.servers.iter().filter(|s| s.is_owner) {
-            let scope = invite::scope(fingerprint, &server.invite);
-            if vault.get(&scope).is_none()
-                && let Err(e) = invite::new_secret().and_then(|secret| vault.put(&scope, secret))
-            {
-                tracing::warn!("could not store the server secret: {e:#}");
+    /// Takes in new keys and returns what to tell the server about them. `asked` keeps each thing
+    /// from being sent twice.
+    fn follow_keys(&self, snapshot: &Snapshot, fingerprint: &str, asked: &mut Asked) -> Vec<ClientMsg> {
+        let me = self.key.verifying_key().to_bytes();
+        let mut out = Vec::new();
+        for server in &snapshot.servers {
+            let todo = membership::keep(&mut self.vault.lock().unwrap(), &self.key, fingerprint, server);
+            let id = server.id;
+            match todo {
+                Ok(Todo::Nothing) => {}
+                Ok(Todo::Prove { epoch, mac }) => {
+                    if asked.insert((id, epoch, me)) {
+                        out.push(ClientMsg::Prove { server: id, epoch, mac });
+                    }
+                }
+                Ok(Todo::Grant { epoch, mut grants }) => {
+                    grants.retain(|(user, _)| asked.insert((id, epoch, *user)));
+                    if !grants.is_empty() {
+                        out.push(ClientMsg::Grant { server: id, epoch, grants });
+                    }
+                }
+                Ok(Todo::FirstKey) => {
+                    if asked.insert((id, 0, me))
+                        && let Some(commands) = self.commands.upgrade()
+                    {
+                        let (me, vault) = (self.key.clone(), self.vault.clone());
+                        let fingerprint = fingerprint.to_owned();
+                        off_thread(commands, move || {
+                            let space = invite::random()?;
+                            let key = membership::new_key(&vault, &me, &fingerprint, space, 1, None)?;
+                            Ok(Command::SendFor(fingerprint, ClientMsg::Rekey { server: id, key }))
+                        });
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("server key: {e:#}");
+                    self.notice(Notice::CannotStore);
+                }
             }
         }
+        // Who leaves and comes back starts over.
+        asked.retain(|(server, _, user)| {
+            snapshot.servers.iter().any(|s| s.id == *server && s.members.iter().any(|m| m.user == *user))
+        });
+        out
     }
 
-    /// Prepares the keys and returns the request to join. Without the server secret there is no request.
+    /// Opens, with the typed code, the server it led to. `true`: found.
+    fn open_invite(&self, keys: &CodeKeys, snapshot: &Snapshot, fingerprint: &str) -> bool {
+        for server in &snapshot.servers {
+            match membership::accept(&mut self.vault.lock().unwrap(), keys, fingerprint, server) {
+                Ok(false) => continue,
+                Ok(true) => self.update(|v| v.joined = Some(server.id)),
+                Err(e) => {
+                    tracing::warn!("invite refused: {e:#}");
+                    self.notice(Notice::CryptoMismatch);
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Prepares the keys and returns the request to join. Without the server key there is no request.
     fn enter(
         &self,
         keys: &mut Keys,
@@ -300,16 +416,15 @@ impl Worker {
         name: &str,
         fingerprint: &str,
     ) -> Option<ClientMsg> {
-        let server = snapshot.servers.iter().find(|s| s.groups.iter().any(|g| g.id == group))?;
+        let server = server_of(snapshot, group)?;
         if !keys.want(group) {
             return None;
         }
-        let scope = invite::scope(fingerprint, &server.invite);
-        let Some(secret) = self.vault.lock().unwrap().get(&scope) else {
-            self.notice(Notice::NeedFullInvite);
+        let Some((bound, key)) = membership::current(&self.vault.lock().unwrap(), fingerprint, server) else {
+            self.notice(Notice::NeedInvite);
             return None;
         };
-        match Call::new(&self.key, name, group, &scope, &secret) {
+        match Call::new(&self.key, name, group, &bound, &key.secret) {
             Ok((call, join)) => {
                 let attempt = keys.begin(call);
                 Some(ClientMsg::EnterGroup { group, attempt, join })
@@ -385,6 +500,8 @@ impl Worker {
     /// Connects and reconnects until told to stop. `Err` carries a situation with no automatic way out.
     async fn stay_connected(&mut self, mut target: Target) -> Result<End, Status> {
         let mut group: Option<GroupId> = None;
+        // The server that group was in, so that going back cannot end up in another one.
+        let mut home: Option<(GroupId, Home)> = None;
         let mut was_online = false;
         let mut wait = Duration::from_secs(1);
         loop {
@@ -414,7 +531,7 @@ impl Worker {
                     was_online = true;
                     wait = Duration::from_secs(1);
                     target.known = Some(link.fingerprint.clone());
-                    match self.session(link, &mut target, &mut group).await {
+                    match self.session(link, &mut target, &mut group, &mut home).await {
                         End::Lost => {}
                         End::Replaced => return Err(Status::Failed(Failure::Replaced)),
                         end => return Ok(end),
@@ -460,7 +577,13 @@ impl Worker {
         }
     }
 
-    async fn session(&mut self, link: Link, target: &mut Target, group: &mut Option<GroupId>) -> End {
+    async fn session(
+        &mut self,
+        link: Link,
+        target: &mut Target,
+        group: &mut Option<GroupId>,
+        home: &mut Option<(GroupId, Home)>,
+    ) -> End {
         let Link { conn, mut send, mut recv, speaker, fingerprint } = link;
         // Back from a drop, the screen only changes once the person is in the group again.
         let mut restoring = group.is_some();
@@ -492,7 +615,12 @@ impl Worker {
         let mut restore = *group;
         let mut keys = Keys::default();
         let mut seen = Seen { snapshot: Snapshot::default(), at: Instant::now() };
-        let mut reply: Option<ClientMsg> = None;
+        let mut outbox: VecDeque<ClientMsg> = VecDeque::new();
+        let mut asked = Asked::new();
+        // Codes typed, until the server shows what each one opens.
+        let mut joining: Vec<CodeKeys> = Vec::new();
+        // Group to go back to once the key of its server is here, which server that is, and since when.
+        let mut resume: Option<(GroupId, Home, Instant)> = None;
         // Group waiting for confirmation or keys, and since when.
         let mut waiting: Option<(GroupId, Instant)> = None;
         let end = loop {
@@ -502,11 +630,18 @@ impl Worker {
                 sent_mute = mute;
                 tell(&conn, &mut send, &ClientMsg::SetMuted(mute)).await;
             }
-            if let Some(msg) = reply.take() {
+            while let Some(msg) = outbox.pop_front() {
                 tell(&conn, &mut send, &msg).await;
             }
             if let Some(wanted) = keys.take_next() {
-                reply = self.enter(&mut keys, wanted, &seen.snapshot, &target.name, &fingerprint);
+                outbox.extend(self.enter(&mut keys, wanted, &seen.snapshot, &target.name, &fingerprint));
+                continue;
+            }
+            if resume.is_some_and(|(_, _, since)| since.elapsed() > KEYS_TIMEOUT) {
+                resume = None;
+                *group = None;
+                self.notice(Notice::NeedInvite);
+                self.show(&keys, &seen, speaker, None);
                 continue;
             }
 
@@ -516,8 +651,8 @@ impl Worker {
                 restoring = false;
                 *group = None;
                 self.notice(Notice::CallNoAnswer);
-                self.show(&keys, &seen, speaker);
-                reply = Some(ClientMsg::LeaveGroup);
+                self.show(&keys, &seen, speaker, None);
+                outbox.push_back(ClientMsg::LeaveGroup);
                 continue;
             }
 
@@ -568,37 +703,64 @@ impl Worker {
                         }
                     },
                     Some(ServerMsg::State(snapshot)) => {
-                        self.keep_own_secrets(&snapshot, &fingerprint);
-                        seen = Seen { snapshot, at: Instant::now() };
-                        // Someone was removed and the invite replaced: the old secret goes out of use.
+                        let before = std::mem::replace(&mut seen, Seen { snapshot, at: Instant::now() }).snapshot;
+                        joining.retain(|keys| !self.open_invite(keys, &seen.snapshot, &fingerprint));
+                        outbox.extend(self.follow_keys(&seen.snapshot, &fingerprint, &mut asked));
+                        // The server's key changed: the call made with the old one ends, and is made
+                        // again as soon as the new one is here.
                         if keys.outdated(|g| scope_of(&seen.snapshot, g, &fingerprint)) {
+                            resume = keys.wanted().and_then(|g| Some((g, home_of(&before, g)?, Instant::now())));
                             keys.clear();
                             restore = None;
                             restoring = false;
-                            *group = None;
-                            self.notice(Notice::InviteChanged);
-                            self.show(&keys, &seen, speaker);
-                            reply = Some(ClientMsg::LeaveGroup);
-                            continue;
+                            outbox.push_back(ClientMsg::LeaveGroup);
                         }
+                        // Back to where the person was before a drop: same server, once its key is here.
                         if let Some(wanted) = restore.take() {
-                            reply = self.enter(&mut keys, wanted, &seen.snapshot, &target.name, &fingerprint);
+                            let now = home_of(&seen.snapshot, wanted).filter(|&now| *home == Some((wanted, now)));
+                            resume = now.map(|h| (wanted, h, Instant::now()));
+                            restoring = false;
+                        }
+                        if let Some((wanted, at, _)) = resume {
+                            let server = server_of(&seen.snapshot, wanted);
+                            match server.filter(|_| home_of(&seen.snapshot, wanted) == Some(at)) {
+                                // Removed from the server, or the group is gone.
+                                None => resume = None,
+                                Some(server) => {
+                                    let vault = self.vault.lock().unwrap();
+                                    let ready = membership::current(&vault, &fingerprint, server).is_some();
+                                    drop(vault);
+                                    if ready {
+                                        resume = None;
+                                        restoring = true;
+                                        let enter = self.enter(&mut keys, wanted, &seen.snapshot, &target.name, &fingerprint);
+                                        outbox.extend(enter);
+                                    }
+                                }
+                            }
                         }
                         keys.confirm(seen.snapshot.current_group);
                         if restoring && keys.active().is_none() && keys.wanted().is_some() {
                             continue;
                         }
                         restoring = false;
-                        *group = keys.wanted();
-                        self.show(&keys, &seen, speaker);
+                        let resuming = resume.map(|r| r.0);
+                        *group = keys.wanted().or(resuming);
+                        if let Some(g) = *group
+                            && let Some(at) = home_of(&seen.snapshot, g)
+                        {
+                            *home = Some((g, at));
+                        }
+                        self.show(&keys, &seen, speaker, resuming);
                     }
                     Some(ServerMsg::Speaking(speaking)) => self.update(|v| v.speaking = speaking),
                     Some(ServerMsg::CallRefused { group: refused, reason }) => {
                         keys.refused(refused);
                         // The group may have filled up or been deleted during the drop.
                         restoring = false;
+                        resume = None;
                         *group = keys.wanted();
-                        self.show(&keys, &seen, speaker);
+                        self.show(&keys, &seen, speaker, None);
                         self.notice(Notice::Refused(reason));
                     }
                     Some(ServerMsg::Error(reason)) => self.notice(Notice::Refused(reason)),
@@ -606,19 +768,42 @@ impl Worker {
                     | ServerMsg::CallChange { .. }
                     | ServerMsg::CallCommit { .. }
                     | ServerMsg::CallWelcome { .. })) => {
-                        reply = self.keys_message(&mut keys, msg);
+                        outbox.extend(self.keys_message(&mut keys, msg));
                         if !restoring {
-                            *group = keys.wanted();
-                            self.show(&keys, &seen, speaker);
+                            let resuming = resume.map(|r| r.0);
+                            *group = keys.wanted().or(resuming);
+                            self.show(&keys, &seen, speaker, resuming);
                         }
                     }
                     Some(ServerMsg::Welcome { .. } | ServerMsg::Rejected(_) | ServerMsg::Refused(_)) => {}
                 },
                 command = self.rx.recv() => match command {
                     Some(Command::Enter(wanted)) => {
-                        reply = self.enter(&mut keys, wanted, &seen.snapshot, &target.name, &fingerprint);
+                        outbox.extend(self.enter(&mut keys, wanted, &seen.snapshot, &target.name, &fingerprint));
+                        restore = None;
                         restoring = false;
+                        resume = None;
                         *group = keys.wanted();
+                        // Noted now: the connection may drop before the server confirms.
+                        if let Some(g) = *group
+                            && let Some(at) = home_of(&seen.snapshot, g)
+                        {
+                            *home = Some((g, at));
+                        }
+                    }
+                    Some(Command::SendFor(print, msg)) => {
+                        if print == fingerprint {
+                            outbox.push_back(msg);
+                        }
+                    }
+                    Some(Command::Join(print, code)) => {
+                        if print == fingerprint {
+                            outbox.push_back(ClientMsg::JoinServer { lookup: code.lookup });
+                            if joining.len() == MAX_JOINING {
+                                joining.remove(0);
+                            }
+                            joining.push(code);
+                        }
                     }
                     Some(Command::Send(msg)) => {
                         match &msg {
@@ -629,12 +814,13 @@ impl Worker {
                                 keys.clear();
                                 restore = None;
                                 restoring = false;
+                                resume = None;
                                 *group = None;
-                                self.show(&keys, &seen, speaker);
+                                self.show(&keys, &seen, speaker, None);
                             }
                             _ => {}
                         }
-                        reply = Some(msg);
+                        outbox.push_back(msg);
                     }
                     other => {
                         if let Some(end) = self.while_offline(other, target, group) {
@@ -669,7 +855,10 @@ impl Worker {
                 *group = None;
                 self.update(|v| v.snapshot.current_group = None);
             }
-            Some(Command::Send(_) | Command::Enter(_) | Command::RetryNow) => {}
+            Some(Command::Tell(notice)) => self.notice(notice),
+            Some(
+                Command::Send(_) | Command::SendFor(..) | Command::Join(..) | Command::Enter(_) | Command::RetryNow,
+            ) => {}
         }
         None
     }
@@ -682,10 +871,28 @@ async fn tell(conn: &quinn::Connection, send: &mut quinn::SendStream, msg: &Clie
     }
 }
 
-/// What the invite secret of this group's server is filed under right now.
+/// Codes waiting for the server at the same time.
+const MAX_JOINING: usize = 16;
+
+/// A server, as far as its keys go: the same group anywhere else is not the same call.
+type Home = (ServerId, SpaceId);
+
+fn home_of(snapshot: &Snapshot, group: GroupId) -> Option<Home> {
+    let server = server_of(snapshot, group)?;
+    Some((server.id, server.access.as_ref()?.space))
+}
+
+/// What has been said about keys on this connection: server, epoch and about whom.
+type Asked = HashSet<(ServerId, u32, UserId)>;
+
+fn server_of(snapshot: &Snapshot, group: GroupId) -> Option<&ServerInfo> {
+    snapshot.servers.iter().find(|s| s.groups.iter().any(|g| g.id == group))
+}
+
+/// The key of this group's server that counts right now.
 fn scope_of(snapshot: &Snapshot, group: GroupId, fingerprint: &str) -> Option<String> {
-    let server = snapshot.servers.iter().find(|s| s.groups.iter().any(|g| g.id == group))?;
-    Some(invite::scope(fingerprint, &server.invite))
+    let access = server_of(snapshot, group)?.access.as_ref()?;
+    Some(invite::bound(&invite::scope(fingerprint, &access.space), access.epoch))
 }
 
 fn lost(reason: quinn::ConnectionError) -> End {

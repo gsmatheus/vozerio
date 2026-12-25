@@ -5,7 +5,7 @@ use crate::{
     i18n::{count_people, fill, t},
     shape::{self, Voice},
     theme::*,
-    ui::{App, Confirm, Layout, Mode, Screen, spaced},
+    ui::{App, Confirm, Layout, Mode, Screen},
     widgets::*,
 };
 use eframe::egui::{Id, Rect, ScrollArea, Sense, Ui, UiBuilder, pos2, vec2};
@@ -64,20 +64,38 @@ impl App {
         // In a narrow window the invite block sits tighter.
         let [people_y, label_y, code_y] = if narrow { [39.0, 79.0, 103.0] } else { [40.0, 88.0, 112.0] };
         BODY.paint(ui, pos2(left, top + people_y), &count_people(server.members.len()), p.soft, width);
-        SMALL.paint(ui, pos2(left, top + label_y), &t().invite, p.soft, width);
-        // The rest of the invite is a secret: it stays off the screen and goes only with the copy.
-        let shown = format!("{} ····", spaced(&server.invite));
-        HEAD.paint(ui, pos2(left, top + code_y), &shown, p.ink, width);
+        SMALL.paint(ui, pos2(left, top + label_y), &t().invite_code, p.soft, width);
+        let code = self.code_of(server);
+        match &code {
+            Some(code) => {
+                HEAD.paint(ui, pos2(left, top + code_y), code, p.ink, width);
+            }
+            None => {
+                let text = if server.is_owner { &t().code_missing_owner } else { &t().code_missing };
+                let galley = SMALL.layout(ui, text, p.ink, width, 2);
+                ui.painter().galley(pos2(left, top + code_y), galley, p.ink);
+            }
+        }
 
-        let copy_width = button_width(ui, &t().copy_invite);
-        let copy_y = top + if narrow { 147.0 } else { 164.0 };
-        let copy = Rect::from_min_size(pos2(left, copy_y), vec2(copy_width, BUTTON));
-        let text = if self.just_copied(ui) { &t().copied } else { &t().copy_invite };
-        if button_in(ui, copy, text, Kind::Full).clicked() {
-            self.copy_invite(ui, server);
+        // Without the code, the button is the way to get one.
+        let action = match (&code, server.is_owner) {
+            (Some(_), _) if self.just_copied(ui) => &t().copied,
+            (Some(_), _) => &t().copy_invite,
+            (None, true) => &t().new_code,
+            (None, false) => &t().enter_code,
+        };
+        let action_width = button_width(ui, action);
+        let action_y = top + if narrow { 147.0 } else { 164.0 };
+        let zone = Rect::from_min_size(pos2(left, action_y), vec2(action_width, BUTTON));
+        if button_in(ui, zone, action, Kind::Full).clicked() {
+            match (&code, server.is_owner) {
+                (Some(_), _) => self.copy_invite(ui, server),
+                (None, true) => self.go(Screen::Confirm(Confirm::NewCode(id))),
+                (None, false) => self.go(Screen::CreateOrJoin),
+            }
         }
         if server.is_owner {
-            let at = if narrow { pos2(left + copy_width + 12.0, copy_y) } else { pos2(left, top + 220.0) };
+            let at = if narrow { pos2(left + action_width + 12.0, action_y) } else { pos2(left, top + 220.0) };
             if button(ui, at, &t().create_group, Kind::Light).clicked() {
                 self.go(Screen::NewGroup(id));
             }
@@ -88,8 +106,15 @@ impl App {
         } else {
             (&t().leave_server, Confirm::LeaveServer(id))
         };
-        if button(ui, pos2(left, foot), leave, Kind::Text).clicked() {
+        let left_button = button(ui, pos2(left, foot), leave, Kind::Text);
+        if left_button.clicked() {
             self.go(Screen::Confirm(what));
+        }
+        if server.is_owner && code.is_some() {
+            let at = pos2(left_button.rect.right() + 16.0, foot);
+            if button(ui, at, &t().new_code, Kind::Text).clicked() {
+                self.go(Screen::Confirm(Confirm::NewCode(id)));
+            }
         }
 
         let area = if narrow {
@@ -165,12 +190,21 @@ impl App {
         Some(top)
     }
 
+    /// The server's invite code, if this computer has it.
+    pub(super) fn code_of(&self, server: &ServerInfo) -> Option<String> {
+        #[cfg(feature = "demo")]
+        if self.demo.is_some() {
+            return Some("K7RM-2WQX-9HTA".into());
+        }
+        self.client.code_for(server)
+    }
+
     pub(super) fn copy_invite(&mut self, ui: &Ui, server: &ServerInfo) {
-        let Some(invite) = self.client.invite_for(server) else {
+        let Some(code) = self.code_of(server) else {
             self.toast(t().invite_missing.clone());
             return;
         };
-        ui.ctx().copy_text(invite);
+        ui.ctx().copy_text(code);
         self.copied_at = Some(Instant::now());
     }
 

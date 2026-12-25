@@ -73,8 +73,8 @@ impl App {
             id: "invite",
             label: &t().invite_code,
             hint: &t().paste_here,
-            // The full invite is 52 characters, plus the dashes.
-            limit: 80,
+            // 12 characters, with room for dashes and stray spaces.
+            limit: 20,
             focus: false,
             action: &t().join,
             kind: Kind::Paper,
@@ -135,20 +135,21 @@ impl App {
         let (Confirm::DeleteServer(id)
         | Confirm::LeaveServer(id)
         | Confirm::DeleteGroup(id, _)
-        | Confirm::RemoveMember(id, _)) = what;
+        | Confirm::RemoveMember(id, _)
+        | Confirm::NewCode(id)) = what;
         let Some(server) = view.snapshot.servers.iter().find(|s| s.id == id) else { return };
         let (title, text, action, msg) = match what {
             Confirm::DeleteServer(_) => (
                 fill(&t().delete_title, &[("name", &server.name)]),
                 &t().delete_server_text,
                 &t().delete_server,
-                ClientMsg::DeleteServer(id),
+                Some(ClientMsg::DeleteServer(id)),
             ),
             Confirm::LeaveServer(_) => (
                 fill(&t().leave_title, &[("name", &server.name)]),
                 &t().leave_server_text,
                 &t().leave_server,
-                ClientMsg::LeaveServer(id),
+                Some(ClientMsg::LeaveServer(id)),
             ),
             Confirm::DeleteGroup(_, group) => {
                 let Some(group) = server.groups.iter().find(|g| g.id == group) else {
@@ -158,19 +159,25 @@ impl App {
                     fill(&t().delete_title, &[("name", &group.name)]),
                     &t().delete_group_text,
                     &t().delete_group,
-                    ClientMsg::DeleteGroup(group.id),
+                    Some(ClientMsg::DeleteGroup(group.id)),
                 )
             }
             Confirm::RemoveMember(_, user) => {
                 let Some(member) = server.members.iter().find(|m| m.user == user) else {
                     return self.go(Screen::Server(id));
                 };
+                let text = if self.code_of(server).is_some() { &t().remove_member_text } else { &t().remove_member_lost_text };
                 (
                     fill(&t().remove_title, &[("name", &member.name)]),
-                    &t().remove_member_text,
+                    text,
                     &t().remove_member,
-                    ClientMsg::RemoveMember { server: id, user },
+                    None,
                 )
+            }
+            Confirm::NewCode(_) => {
+                // Without the old key there is no telling who had it: they are not sent the new one.
+                let text = if self.code_of(server).is_some() { &t().new_code_text } else { &t().new_code_lost_text };
+                (t().new_code_title.clone(), text, &t().new_code, None)
             }
         };
         let back = if matches!(what, Confirm::DeleteGroup(..)) { Screen::Home } else { Screen::Server(id) };
@@ -190,9 +197,19 @@ impl App {
             return self.go(back);
         }
         if button(ui, pos2(keep.rect.right() + 12.0, row), action, Kind::Light).clicked() {
-            self.client.send(msg);
-            if let Confirm::RemoveMember(server, user) = what {
-                self.removing = Some((server, user));
+            match what {
+                // These two make a new key first.
+                Confirm::RemoveMember(server, user) => {
+                    let servers = view.snapshot.servers.iter().find(|s| s.id == server);
+                    let epoch = servers.and_then(|s| s.access.as_ref()).map_or(0, |a| a.epoch);
+                    self.client.remove_member(server, user);
+                    self.removing = Some((server, user, epoch));
+                }
+                Confirm::NewCode(server) => self.client.new_code(server),
+                _ => {}
+            }
+            if let Some(msg) = msg {
+                self.client.send(msg);
             }
             self.go(if matches!(what, Confirm::LeaveServer(_) | Confirm::DeleteServer(_)) {
                 Screen::Home

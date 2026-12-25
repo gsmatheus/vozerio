@@ -37,16 +37,17 @@ async fn a_call_between_three_people() {
     let mut bia = join(&addr, 2, "Bia").await;
     let mut caio = join(&addr, 3, "Caio").await;
 
-    send(&mut ana, ClientMsg::CreateServer { name: "Home".into(), color: ServerColor::Ipe }).await;
+    let (create, lookup) = new_server();
+    send(&mut ana, create).await;
     let s = state_where(&mut ana, |s| !s.servers.is_empty()).await;
-    let (server, group, invite) = (s.servers[0].id, s.servers[0].groups[0].id, s.servers[0].invite.clone());
+    let (server, group) = (s.servers[0].id, s.servers[0].groups[0].id);
 
     // Without an invite there is no joining the group.
     send(&mut bia, enter(group)).await;
     assert_eq!(refusal(&mut bia).await, Refusal::GroupNotFound);
 
     for p in [&mut bia, &mut caio] {
-        send(p, ClientMsg::JoinServer { invite: invite.clone() }).await;
+        send(p, ClientMsg::JoinServer { lookup }).await;
         state_where(p, |s| !s.servers.is_empty()).await;
     }
     for p in [&mut ana, &mut bia] {

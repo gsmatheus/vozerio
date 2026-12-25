@@ -14,14 +14,15 @@ use sha2::{Digest, Sha256};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::time::{sleep, timeout};
 use vozerio_client_core::{
-    Client, Invite, Notice,
+    Client, Notice,
     e2ee::{Call, Media, mixer_id},
-    invite::scope,
+    invite::{Bundle, CodeKeys, bound, scope},
 };
 use vozerio_protocol::{GroupId, Member, *};
 
 const GROUP: GroupId = 7;
-const CODE: &str = "K7QF2MXR9T";
+const CODE: &str = "K7QF2MXR9TDW";
+const SPACE: SpaceId = [3; 16];
 const SECRET: [u8; 16] = [5; 16];
 
 struct Liar {
@@ -29,8 +30,9 @@ struct Liar {
     send: SendStream,
     recv: RecvStream,
     victim: UserId,
-    /// What the invite secret belongs to on this server.
+    /// What the server's key is tied to.
     scope: String,
+    envelope: Vec<u8>,
 }
 
 impl Liar {
@@ -65,10 +67,10 @@ impl Liar {
             id: 1,
             name: "Home".into(),
             color: ServerColor::Ipe,
-            invite: CODE.into(),
+            access: Some(Access { space: SPACE, epoch: 1, envelope: self.envelope.clone(), grant: None }),
             is_owner: false,
             groups: vec![group],
-            members: vec![Member { user: self.victim, name: "Bia".into(), online: true }],
+            members: vec![Member { user: self.victim, name: "Bia".into(), online: true, proof: None, granted: 0 }],
         };
         ServerMsg::State(Snapshot { servers: vec![server], current_group: inside.then_some(GROUP) })
     }
@@ -109,23 +111,29 @@ async fn lure(dir: &Dir) -> (Liar, Client, Vec<u8>) {
     let ClientMsg::Hello { user, .. } = read_msg(&mut recv, MAX_HELLO_MSG).await.unwrap() else {
         panic!("no hello")
     };
-    let mut liar = Liar { conn, send, recv, victim: user, scope: scope(&print, CODE) };
+    let scope = bound(&scope(&print, &SPACE), 1);
+    let keys = CodeKeys::derive(CODE, &print).unwrap();
+    let bundle = Bundle { key: SECRET, code: CODE.into(), owner: key(3).verifying_key().to_bytes() };
+    let envelope = keys.invitation(&scope, &bundle).unwrap().envelope;
+    let mut liar = Liar { conn, send, recv, victim: user, scope, envelope };
     liar.say(ServerMsg::Welcome { speaker: 1 }).await;
     let state = liar.state(false, &[]);
     liar.say(state).await;
     wait(&client, "the fake server showing up", |v| !v.snapshot.servers.is_empty()).await;
 
-    let sent = client.join(&Invite::new(CODE, SECRET, &print).unwrap().text()).unwrap();
-    assert_eq!(sent, CODE);
-    // Only the short code goes out.
+    client.join(CODE).unwrap();
+    // The code itself stays in the app.
     liar.hear(|m| match m {
-        ClientMsg::JoinServer { invite } => {
-            assert_eq!(invite, CODE);
+        ClientMsg::JoinServer { lookup } => {
+            assert_eq!(lookup, keys.lookup);
             Some(())
         }
         _ => None,
     })
     .await;
+    let state = liar.state(false, &[]);
+    liar.say(state).await;
+    wait(&client, "the key opening", |v| client.code_for(&v.snapshot.servers[0]).is_some()).await;
     client.enter_group(GROUP);
     let join = liar
         .hear(|m| match m {
