@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use std::{net::SocketAddr, path::PathBuf};
 use vozerio_protocol::DEFAULT_PORT;
-use vozerio_server::{Config, Server};
+use vozerio_server::{Config, Limits, Server};
 
 const HELP: &str = "Uso: vozerio-server [--bind ENDEREÇO:PORTA] [--data PASTA]
 
@@ -16,8 +16,11 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let mut config =
-        Config { bind: SocketAddr::from(([0, 0, 0, 0], DEFAULT_PORT)), data_dir: PathBuf::from("data") };
+    let mut config = Config {
+        bind: SocketAddr::from(([0, 0, 0, 0], DEFAULT_PORT)),
+        data_dir: PathBuf::from("data"),
+        limits: Limits::default(),
+    };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {

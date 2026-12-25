@@ -60,6 +60,10 @@ impl Profile {
         })
     }
 
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     pub fn load(dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(dir).with_context(|| format!("criando {}", dir.display()))?;
         let key = load_or_create_key(&dir.join("identity.key"))?;

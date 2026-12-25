@@ -64,7 +64,9 @@ impl App {
         let [people_y, label_y, code_y] = if narrow { [39.0, 79.0, 103.0] } else { [40.0, 88.0, 112.0] };
         BODY.paint(ui, pos2(left, top + people_y), &count_people(server.members.len()), p.soft, width);
         SMALL.paint(ui, pos2(left, top + label_y), "Convite", p.soft, width);
-        HEAD.paint(ui, pos2(left, top + code_y), &spaced(&server.invite), p.ink, width);
+        // O resto do convite é segredo: fica fora da tela e vai junto só na cópia.
+        let shown = format!("{} ····", spaced(&server.invite));
+        HEAD.paint(ui, pos2(left, top + code_y), &shown, p.ink, width);
 
         let copy_width = button_width(ui, "Copiar convite");
         let copy_y = top + if narrow { 147.0 } else { 164.0 };
@@ -142,7 +144,11 @@ impl App {
     }
 
     pub(super) fn copy_invite(&mut self, ui: &Ui, server: &ServerInfo) {
-        ui.ctx().copy_text(server.invite.clone());
+        let Some(invite) = self.client.invite_for(server) else {
+            self.toast("Falta o convite completo. Peça a quem criou o servidor.");
+            return;
+        };
+        ui.ctx().copy_text(invite);
         self.copied_at = Some(Instant::now());
     }
 

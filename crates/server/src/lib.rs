@@ -1,21 +1,27 @@
 //! Servidor do Vozerio: autentica pessoas, guarda servidores e grupos e repassa a voz.
 //! A voz não é mixada nem decodificada aqui: cada quadro é copiado para o resto do grupo.
 
+mod calls;
+mod limits;
 mod store;
 
+pub use limits::Limits;
+
 use anyhow::{Context, Result, bail};
+use calls::{Call, Outbox};
 use ed25519_dalek::{Signature, VerifyingKey};
 use quinn::{Connection, Endpoint, VarInt};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use limits::{Gate, RateLimit};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
 use store::Store;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tracing::{debug, info, warn};
 use vozerio_protocol::*;
 
@@ -29,10 +35,13 @@ const COMMANDS_PER_SEC: f64 = 10.0;
 const SPEAKING_CHECK: Duration = Duration::from_millis(150);
 /// Quem ficou este tempo sem mandar voz parou de falar.
 const SPEAKING_FOR: Duration = Duration::from_millis(400);
+/// Mensagens de chave esperando para sair; uma conexão que acumula tantas não está lendo.
+const MAX_PENDING_EVENTS: usize = 256;
 
 pub struct Config {
     pub bind: SocketAddr,
     pub data_dir: PathBuf,
+    pub limits: Limits,
 }
 
 pub struct Server {
@@ -48,7 +57,7 @@ impl Server {
         let store = Store::open(&config.data_dir.join("vozerio.db"))?;
         let endpoint = Endpoint::server(tls_config(&config.data_dir)?, config.bind)
             .with_context(|| format!("abrindo a porta UDP {}", config.bind))?;
-        Ok(Self { endpoint, hub: Arc::new(Hub::new(store)) })
+        Ok(Self { endpoint, hub: Arc::new(Hub::new(store, Arc::new(Gate::new(config.limits)))) })
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr> {
@@ -71,21 +80,37 @@ impl Server {
         loop {
             tick.tick().await;
             self.hub.publish_speaking();
+            if let Err(e) = self.hub.drop_stalled() {
+                warn!("ao encerrar uma troca de chaves parada: {e:#}");
+            }
         }
     }
 
     async fn accept_loop(&self) {
+        // Vagas reservadas antes do handshake, para os que estão chegando também contarem.
+        let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         while let Some(incoming) = self.endpoint.accept().await {
-            if self.endpoint.open_connections() >= MAX_CONNECTIONS {
-                incoming.refuse();
+            // Antes de contar contra um endereço, confirma que ele é mesmo de quem está chamando.
+            if !incoming.remote_address_validated() {
+                let _ = incoming.retry();
                 continue;
             }
+            let addr = incoming.remote_address();
+            let Ok(slot) = slots.clone().try_acquire_owned() else {
+                incoming.refuse();
+                continue;
+            };
+            let Some(permit) = self.hub.gate.enter(addr.ip()) else {
+                debug!(%addr, "recusada: limite do endereço");
+                incoming.refuse();
+                continue;
+            };
             let hub = self.hub.clone();
             tokio::spawn(async move {
-                let addr = incoming.remote_address();
+                let _held = (slot, permit);
                 match incoming.await {
                     Ok(conn) => {
-                        if let Err(e) = serve(hub, conn).await {
+                        if let Err(e) = serve(hub, conn, addr.ip()).await {
                             debug!(%addr, "conexão terminou: {e:#}");
                         }
                     }
@@ -143,11 +168,14 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 
 struct Session {
     user: UserId,
+    ip: IpAddr,
     name: String,
     conn: Connection,
     /// Só o estado mais recente interessa; um app lento não acumula fila.
     state: watch::Sender<Snapshot>,
     speaking: watch::Sender<Vec<SpeakerId>>,
+    /// Mensagens de chave: todas, na ordem.
+    events: mpsc::Sender<ServerMsg>,
     group: Option<GroupId>,
     muted: bool,
 }
@@ -156,14 +184,15 @@ struct Inner {
     store: Store,
     sessions: BTreeMap<SpeakerId, Session>,
     next_speaker: SpeakerId,
-    /// Quando cada conversa em andamento começou.
-    calls: HashMap<GroupId, Instant>,
+    /// As conversas em andamento.
+    calls: HashMap<GroupId, Call>,
 }
 
 /// O que `send_loop` acompanha para uma conexão.
 struct Updates {
     state: watch::Receiver<Snapshot>,
     speaking: watch::Receiver<Vec<SpeakerId>>,
+    events: mpsc::Receiver<ServerMsg>,
 }
 
 struct Route {
@@ -176,18 +205,30 @@ struct Hub {
     /// Para cada pessoa que pode falar, as conexões que a escutam. Fica fora do `Mutex`
     /// para que a voz nunca espere pelo banco de dados.
     routes: RwLock<HashMap<SpeakerId, Route>>,
+    gate: Arc<Gate>,
 }
 
 impl Hub {
-    fn new(store: Store) -> Self {
+    fn new(store: Store, gate: Arc<Gate>) -> Self {
         Self {
             inner: Mutex::new(Inner { store, sessions: BTreeMap::new(), next_speaker: 1, calls: HashMap::new() }),
             routes: RwLock::default(),
+            gate,
         }
     }
 
-    fn connect(&self, user: UserId, name: String, conn: Connection) -> Result<(SpeakerId, Updates)> {
+    /// `ip` é o da chegada: a conexão pode mudar de endereço depois, e os limites não mudam com ela.
+    fn connect(&self, user: UserId, name: String, conn: Connection, ip: IpAddr) -> Result<(SpeakerId, Updates)> {
         let mut inner = self.inner.lock().unwrap();
+        // IDs são de graça de criar; o total e o ritmo por endereço são limitados.
+        if !inner.store.user_exists(&user)? {
+            if inner.store.user_count()? >= self.gate.limits.users {
+                bail!("Este servidor não aceita mais pessoas novas.");
+            }
+            if !self.gate.new_user(ip) {
+                bail!("Muitos IDs novos vindos da sua rede. Tente mais tarde.");
+            }
+        }
         inner.store.upsert_user(&user, &name)?;
         // O mesmo ID em outra janela ou computador: vale a conexão mais nova.
         let old: Vec<_> = inner.sessions.iter().filter(|(_, s)| s.user == user).map(|(id, _)| *id).collect();
@@ -200,17 +241,26 @@ impl Hub {
         inner.next_speaker += 1;
         let (state, state_rx) = watch::channel(Snapshot::default());
         let (speaking, speaking_rx) = watch::channel(Vec::new());
-        inner.sessions.insert(speaker, Session { user, name, conn, state, speaking, group: None, muted: false });
-        let servers = inner.store.servers_of(&user)?;
-        self.publish(&mut inner, &servers, &[user])?;
-        Ok((speaker, Updates { state: state_rx, speaking: speaking_rx }))
+        let (events, events_rx) = mpsc::channel(MAX_PENDING_EVENTS);
+        let session = Session { user, ip, name, conn, state, speaking, events, group: None, muted: false };
+        inner.sessions.insert(speaker, session);
+        let published = inner.store.servers_of(&user).and_then(|servers| self.publish(&mut inner, &servers, &[user]));
+        if let Err(e) = published {
+            inner.sessions.remove(&speaker);
+            return Err(e);
+        }
+        Ok((speaker, Updates { state: state_rx, speaking: speaking_rx, events: events_rx }))
     }
 
     fn disconnect(&self, speaker: SpeakerId) -> Result<()> {
         let mut inner = self.inner.lock().unwrap();
         // Já removida quando outra conexão da mesma pessoa assumiu.
         let Some(session) = inner.sessions.remove(&speaker) else { return Ok(()) };
-        let servers = inner.store.servers_of(&session.user)?;
+        // Mesmo sem o banco, a chamada e as rotas de voz precisam ser refeitas.
+        let servers = inner.store.servers_of(&session.user).unwrap_or_else(|e| {
+            warn!("ao desconectar: {e:#}");
+            Vec::new()
+        });
         self.publish(&mut inner, &servers, &[])
     }
 
@@ -231,13 +281,18 @@ impl Hub {
                 servers = inner.store.servers_of(&user)?;
             }
             ClientMsg::CreateServer { name, color } => {
-                servers.push(inner.store.create_server(&user, &clean_name(&name)?, color)?);
+                let name = clean_name(&name)?;
+                if inner.store.server_count()? >= self.gate.limits.servers {
+                    bail!("Este servidor não aceita mais servidores novos.");
+                }
+                if !self.gate.new_server(session.ip) {
+                    bail!("Muitos servidores criados a partir da sua rede. Tente mais tarde.");
+                }
+                servers.push(inner.store.create_server(&user, &name, color)?);
             }
             ClientMsg::JoinServer { invite } => servers.push(inner.store.join_server(&user, &invite)?),
-            ClientMsg::LeaveServer(id) => {
-                inner.store.leave_server(&user, id)?;
-                servers.push(id);
-            }
+            // Sem ter saído de nada, ninguém precisa de um estado novo.
+            ClientMsg::LeaveServer(id) => servers.extend(inner.store.leave_server(&user, id)?.then_some(id)),
             ClientMsg::DeleteServer(id) => {
                 let members = inner.store.members_of(id)?;
                 inner.store.delete_server(&user, id)?;
@@ -248,20 +303,48 @@ impl Hub {
                 servers.push(server);
             }
             ClientMsg::DeleteGroup(id) => servers.push(inner.store.delete_group(&user, id)?),
-            ClientMsg::EnterGroup(id) => {
-                let server = inner.store.group_for_member(&user, id)?;
+            ClientMsg::EnterGroup { group: id, attempt, join } => {
                 let previous = session.group;
-                if previous != Some(id) {
-                    let count = inner.sessions.values().filter(|s| s.group == Some(id)).count();
-                    if count >= MAX_GROUP_PARTICIPANTS {
-                        bail!("Este grupo está cheio ({MAX_GROUP_PARTICIPANTS} pessoas).");
-                    }
+                if previous == Some(id) {
+                    return Ok(());
                 }
-                inner.sessions.get_mut(&speaker).context("sessão encerrada")?.group = Some(id);
+                let count = inner.sessions.values().filter(|s| s.group == Some(id)).count();
+                let allowed = match inner.store.group_for_member(&user, id) {
+                    Err(e) => Err(e.to_string()),
+                    Ok(_) if count >= MAX_GROUP_PARTICIPANTS => {
+                        Err(format!("Este grupo está cheio ({MAX_GROUP_PARTICIPANTS} pessoas)."))
+                    }
+                    Ok(_) if join.len() > MAX_JOIN_BYTES => Err("Pedido de entrada inválido.".into()),
+                    Ok(server) => Ok(server),
+                };
+                let session = inner.sessions.get_mut(&speaker).context("sessão encerrada")?;
+                let server = match allowed {
+                    Ok(server) => server,
+                    Err(reason) => {
+                        deliver(&inner.sessions, vec![(speaker, ServerMsg::CallRefused { group: id, reason })]);
+                        return Ok(());
+                    }
+                };
+                session.group = Some(id);
+                inner.calls.entry(id).or_insert_with(Call::new).wait(speaker, user, join, attempt);
                 servers.push(server);
                 if let Some(previous) = previous {
                     servers.push(inner.store.group_for_member(&user, previous)?);
                 }
+            }
+            ClientMsg::CallCommit { group, epoch, commit, welcome, refused } => {
+                let Some(call) = inner.calls.get_mut(&group) else { return Ok(()) };
+                let mut out = Outbox::new();
+                let rejected = call.answer(speaker, group, epoch, commit, welcome, &refused, &mut out);
+                for id in rejected {
+                    let Some(s) = inner.sessions.get_mut(&id) else { continue };
+                    s.group = None;
+                    let reason = "Seu convite deste servidor está desatualizado. Peça o convite completo de novo.";
+                    out.push((id, ServerMsg::CallRefused { group, reason: reason.into() }));
+                    users.push(s.user);
+                    servers.push(inner.store.group_for_member(&s.user, group)?);
+                }
+                deliver(&inner.sessions, out);
             }
             ClientMsg::LeaveGroup => {
                 if let Some(id) = session.group.take() {
@@ -286,14 +369,40 @@ impl Hub {
         self.publish(inner, &servers, &users)
     }
 
+    /// Tira da chamada quem deixou uma troca de chaves sem resposta, para não travar os demais.
+    fn drop_stalled(&self) -> Result<()> {
+        let mut inner = self.inner.lock().unwrap();
+        let inner = &mut *inner;
+        let timeout = self.gate.limits.commit_timeout;
+        let stalled: Vec<_> =
+            inner.calls.iter().filter_map(|(group, call)| Some((*group, call.stalled(timeout)?))).collect();
+        if stalled.is_empty() {
+            return Ok(());
+        }
+        let (mut servers, mut users) = (Vec::new(), Vec::new());
+        for (group, speaker) in stalled {
+            let Some(s) = inner.sessions.get_mut(&speaker) else { continue };
+            s.group = None;
+            let user = s.user;
+            let reason = "Você saiu da chamada: o app não respondeu à troca de chaves.".into();
+            users.push(user);
+            servers.push(inner.store.group_for_member(&user, group)?);
+            deliver(&inner.sessions, vec![(speaker, ServerMsg::CallRefused { group, reason })]);
+        }
+        self.publish(inner, &servers, &users)
+    }
+
     /// Refaz as rotas de voz e envia o estado novo a quem foi afetado.
     fn publish(&self, inner: &mut Inner, servers: &[ServerId], users: &[UserId]) -> Result<()> {
         *self.routes.write().unwrap() = build_routes(&inner.sessions);
-        let talking: HashSet<GroupId> = inner.sessions.values().filter_map(|s| s.group).collect();
-        inner.calls.retain(|group, _| talking.contains(group));
-        for group in talking {
-            inner.calls.entry(group).or_insert_with(Instant::now);
-        }
+        let sessions = &inner.sessions;
+        let mut out = Outbox::new();
+        inner.calls.retain(|group, call| {
+            call.retain(|speaker| sessions.get(&speaker).is_some_and(|s| s.group == Some(*group)));
+            call.advance(*group, &mut out);
+            !call.is_empty()
+        });
+        deliver(sessions, out);
 
         let mut affected: HashSet<UserId> = users.iter().copied().collect();
         for server in servers {
@@ -332,8 +441,8 @@ impl Hub {
     fn relay(&self, speaker: SpeakerId, packet: &[u8]) {
         let routes = self.routes.read().unwrap();
         let Some(route) = routes.get(&speaker) else { return };
-        // Só o número da sequência, sem voz, marca o fim de uma fala.
-        *route.last_voice.lock().unwrap() = (packet.len() > 4).then(Instant::now);
+        // A marca de fim de fala vai aberta; o resto é cifrado e o servidor não lê.
+        *route.last_voice.lock().unwrap() = (packet[0] & VOICE_END == 0).then(Instant::now);
         let mut out = Vec::with_capacity(4 + packet.len());
         out.extend_from_slice(&speaker.to_be_bytes());
         out.extend_from_slice(packet);
@@ -341,6 +450,17 @@ impl Hub {
         for listener in &route.listeners {
             // Voz é descartável: uma falha aqui afeta só este quadro.
             let _ = listener.send_datagram(out.clone());
+        }
+    }
+}
+
+/// Entrega as mensagens de chave. Quem não as está lendo perde a conexão.
+fn deliver(sessions: &BTreeMap<SpeakerId, Session>, out: Outbox) {
+    for (speaker, msg) in out {
+        if let Some(s) = sessions.get(&speaker)
+            && s.events.try_send(msg).is_err()
+        {
+            s.conn.close(VarInt::from_u32(0), b"fila cheia");
         }
     }
 }
@@ -371,7 +491,7 @@ fn snapshot(inner: &Inner, viewer: &Session) -> Result<Snapshot> {
             m.online = online.contains(&m.user);
         }
         for g in &mut info.groups {
-            g.talking_for = inner.calls.get(&g.id).map(|t| t.elapsed().as_secs() as u32);
+            g.talking_for = inner.calls.get(&g.id).map(|c| c.since.elapsed().as_secs() as u32);
             g.participants = inner
                 .sessions
                 .iter()
@@ -387,29 +507,6 @@ fn snapshot(inner: &Inner, viewer: &Session) -> Result<Snapshot> {
         servers.push(info);
     }
     Ok(Snapshot { servers, current_group: viewer.group })
-}
-
-struct RateLimit {
-    per_sec: f64,
-    tokens: f64,
-    last: Instant,
-}
-
-impl RateLimit {
-    fn new(per_sec: f64) -> Self {
-        Self { per_sec, tokens: per_sec, last: Instant::now() }
-    }
-
-    fn allow(&mut self) -> bool {
-        let now = Instant::now();
-        self.tokens = (self.tokens + (now - self.last).as_secs_f64() * self.per_sec).min(self.per_sec);
-        self.last = now;
-        if self.tokens < 1.0 {
-            return false;
-        }
-        self.tokens -= 1.0;
-        true
-    }
 }
 
 fn verify_hello(conn: &Connection, msg: ClientMsg) -> Result<(UserId, String)> {
@@ -433,10 +530,14 @@ fn verify_hello(conn: &Connection, msg: ClientMsg) -> Result<(UserId, String)> {
     Ok((user, clean_name(&name)?))
 }
 
-async fn serve(hub: Arc<Hub>, conn: Connection) -> Result<()> {
+async fn serve(hub: Arc<Hub>, conn: Connection, ip: IpAddr) -> Result<()> {
     let (mut send, mut recv) = tokio::time::timeout(HANDSHAKE_TIMEOUT, conn.accept_bi()).await??;
-    let hello = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_msg(&mut recv, MAX_CLIENT_MSG)).await??;
-    let (user, name) = match verify_hello(&conn, hello) {
+    // Sem se identificar, ninguém faz o servidor reservar mais que isto.
+    let hello = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_msg(&mut recv, MAX_HELLO_MSG)).await??;
+    let accepted = verify_hello(&conn, hello).and_then(|(user, name)| {
+        Ok((user, hub.connect(user, name, conn.clone(), ip).map_err(public)?))
+    });
+    let (user, (speaker, updates)) = match accepted {
         Ok(ok) => ok,
         Err(e) => {
             write_msg(&mut send, &ServerMsg::Rejected(e.to_string())).await?;
@@ -446,7 +547,6 @@ async fn serve(hub: Arc<Hub>, conn: Connection) -> Result<()> {
             return Ok(());
         }
     };
-    let (speaker, updates) = hub.connect(user, name, conn.clone())?;
     info!(speaker, user = short_id(&user), "entrou");
 
     let (errors_tx, errors_rx) = mpsc::channel(16);
@@ -463,13 +563,23 @@ async fn serve(hub: Arc<Hub>, conn: Connection) -> Result<()> {
     result
 }
 
+/// O que a pessoa pode ler de um erro: detalhes do banco ficam só no registro.
+fn public(e: anyhow::Error) -> anyhow::Error {
+    if e.is::<rusqlite::Error>() {
+        warn!("banco de dados: {e:#}");
+        anyhow::anyhow!("Erro interno do servidor.")
+    } else {
+        e
+    }
+}
+
 async fn send_loop(
     mut send: quinn::SendStream,
     speaker: SpeakerId,
     updates: Updates,
     mut errors: mpsc::Receiver<String>,
 ) -> Result<()> {
-    let Updates { mut state, mut speaking } = updates;
+    let Updates { mut state, mut speaking, mut events } = updates;
     write_msg(&mut send, &ServerMsg::Welcome { speaker }).await?;
     state.mark_changed();
     loop {
@@ -482,6 +592,7 @@ async fn send_loop(
                 changed?;
                 ServerMsg::Speaking(speaking.borrow_and_update().clone())
             }
+            Some(msg) = events.recv() => msg,
             Some(e) = errors.recv() => ServerMsg::Error(e),
         };
         write_msg(&mut send, &msg).await?;
@@ -494,7 +605,7 @@ async fn command_loop(
     mut recv: quinn::RecvStream,
     errors: mpsc::Sender<String>,
 ) -> Result<()> {
-    let mut limit = RateLimit::new(COMMANDS_PER_SEC);
+    let mut limit = RateLimit::new(COMMANDS_PER_SEC, COMMANDS_PER_SEC);
     loop {
         let msg: ClientMsg = read_msg(&mut recv, MAX_CLIENT_MSG).await?;
         // Freia em vez de descartar, para nenhum pedido sumir.
@@ -502,22 +613,16 @@ async fn command_loop(
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         if let Err(e) = hub.handle(speaker, msg) {
-            let text = if e.is::<rusqlite::Error>() {
-                warn!("banco de dados: {e:#}");
-                "Erro interno do servidor.".to_owned()
-            } else {
-                e.to_string()
-            };
-            let _ = errors.try_send(text);
+            let _ = errors.try_send(public(e).to_string());
         }
     }
 }
 
 async fn voice_loop(hub: &Hub, speaker: SpeakerId, conn: &Connection) -> Result<()> {
-    let mut limit = RateLimit::new(VOICE_FRAMES_PER_SEC);
+    let mut limit = RateLimit::new(VOICE_FRAMES_PER_SEC, VOICE_FRAMES_PER_SEC);
     loop {
         let packet = conn.read_datagram().await?;
-        if (4..=4 + MAX_OPUS_BYTES).contains(&packet.len()) && limit.allow() {
+        if (2..=MAX_VOICE_BYTES).contains(&packet.len()) && limit.allow() {
             hub.relay(speaker, &packet);
         }
     }

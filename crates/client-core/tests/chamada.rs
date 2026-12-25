@@ -1,85 +1,21 @@
 //! Servidor real e pessoas reais, pela rede local, sem placa de som.
 
+mod comum;
+
 use bytes::Bytes;
-use ed25519_dalek::{Signer, SigningKey};
-use std::{net::SocketAddr, path::PathBuf, time::Duration};
+use comum::*;
+use ed25519_dalek::Signer;
+use std::time::Duration;
 use tokio::time::timeout;
 use vozerio_client_core::net::{self, ConnectError, Link};
 use vozerio_protocol::*;
 
-struct Dir(PathBuf);
-
-impl Dir {
-    fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("vozerio-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        Self(dir)
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn server(dir: &Dir) -> String {
-    let bind = SocketAddr::from(([127, 0, 0, 1], 0));
-    let server =
-        vozerio_server::Server::bind(vozerio_server::Config { bind, data_dir: dir.0.clone() }).unwrap();
-    let addr = server.local_addr().unwrap().to_string();
-    tokio::spawn(server.run(std::future::pending()));
-    addr
-}
-
-fn key(n: u8) -> SigningKey {
-    SigningKey::from_bytes(&[n; 32])
-}
-
-async fn join(addr: &str, n: u8, name: &str) -> Link {
-    net::connect(addr, &key(n), name, None).await.unwrap()
-}
-
-async fn send(link: &mut Link, msg: ClientMsg) {
-    write_msg(&mut link.send, &msg).await.unwrap();
-}
-
-async fn state_where(link: &mut Link, ok: impl Fn(&Snapshot) -> bool) -> Snapshot {
-    timeout(Duration::from_secs(5), async {
-        loop {
-            if let ServerMsg::State(s) = read_msg(&mut link.recv, MAX_SERVER_MSG).await.unwrap()
-                && ok(&s)
-            {
-                return s;
-            }
-        }
-    })
-    .await
-    .expect("o estado esperado não chegou")
-}
-
 async fn speaking(link: &mut Link) -> Vec<SpeakerId> {
-    timeout(Duration::from_secs(5), async {
-        loop {
-            if let ServerMsg::Speaking(s) = read_msg(&mut link.recv, MAX_SERVER_MSG).await.unwrap() {
-                return s;
-            }
-        }
+    next(link, |m| match m {
+        ServerMsg::Speaking(s) => Some(s),
+        _ => None,
     })
     .await
-    .expect("o aviso de fala não chegou")
-}
-
-async fn error(link: &mut Link) -> String {
-    timeout(Duration::from_secs(5), async {
-        loop {
-            if let ServerMsg::Error(e) = read_msg(&mut link.recv, MAX_SERVER_MSG).await.unwrap() {
-                return e;
-            }
-        }
-    })
-    .await
-    .expect("o erro esperado não chegou")
 }
 
 fn people(s: &Snapshot) -> usize {
@@ -93,7 +29,7 @@ async fn hears(link: &Link) -> Option<Bytes> {
 #[tokio::test(flavor = "multi_thread")]
 async fn chamada_entre_tres_pessoas() {
     let dir = Dir::new("chamada");
-    let addr = server(&dir);
+    let addr = server(&dir, Limits::default());
     let mut ana = join(&addr, 1, "Ana").await;
     let mut bia = join(&addr, 2, "Bia").await;
     let mut caio = join(&addr, 3, "Caio").await;
@@ -103,15 +39,15 @@ async fn chamada_entre_tres_pessoas() {
     let (server, group, invite) = (s.servers[0].id, s.servers[0].groups[0].id, s.servers[0].invite.clone());
 
     // Sem convite não dá para entrar no grupo.
-    send(&mut bia, ClientMsg::EnterGroup(group)).await;
-    assert_eq!(error(&mut bia).await, "Grupo não encontrado.");
+    send(&mut bia, enter(group)).await;
+    assert_eq!(refusal(&mut bia).await, "Grupo não encontrado.");
 
     for p in [&mut bia, &mut caio] {
         send(p, ClientMsg::JoinServer { invite: invite.clone() }).await;
         state_where(p, |s| !s.servers.is_empty()).await;
     }
     for p in [&mut ana, &mut bia] {
-        send(p, ClientMsg::EnterGroup(group)).await;
+        send(p, enter(group)).await;
     }
     for p in [&mut ana, &mut bia, &mut caio] {
         let s = state_where(p, |s| people(s) == 2).await;
@@ -120,7 +56,8 @@ async fn chamada_entre_tres_pessoas() {
     }
 
     // A voz da Ana chega só à Bia; Caio está no servidor, mas fora do grupo.
-    let voice = Bytes::from_static(b"\0\0\0\x05opus");
+    // Marcas abertas e o resto cifrado: para o servidor são só bytes.
+    let voice = Bytes::from_static(b"\0cifrado");
     ana.conn.send_datagram(voice.clone()).unwrap();
     let got = hears(&bia).await.expect("Bia não ouviu");
     assert_eq!(got[..4], ana.speaker.to_be_bytes());
@@ -153,7 +90,7 @@ async fn chamada_entre_tres_pessoas() {
 #[tokio::test(flavor = "multi_thread")]
 async fn identidade_e_certificado() {
     let dir = Dir::new("identidade");
-    let addr = server(&dir);
+    let addr = server(&dir, Limits::default());
     let first = join(&addr, 1, "Ana").await;
     let print = first.fingerprint.clone();
 
@@ -174,13 +111,13 @@ async fn identidade_e_certificado() {
 #[tokio::test(flavor = "multi_thread")]
 async fn recusa_assinatura_falsa_ou_reaproveitada() {
     let dir = Dir::new("assinatura");
-    let addr = server(&dir);
+    let addr = server(&dir, Limits::default());
     let ana = key(1).verifying_key().to_bytes();
     let hello = |signature: Vec<u8>, version| ClientMsg::Hello { version, user: ana, signature, name: "Ana".into() };
 
     let (conn, _) = net::open(&addr, None).await.unwrap();
-    let valid = key(1).sign(&net::session_proof(&conn, &ana).unwrap()).to_vec();
-    let forged = key(2).sign(&net::session_proof(&conn, &ana).unwrap()).to_vec();
+    let valid = key(1).sign(&net::session_proof(&conn, &ana).unwrap()).to_bytes().to_vec();
+    let forged = key(2).sign(&net::session_proof(&conn, &ana).unwrap()).to_bytes().to_vec();
     let rejected = |r| matches!(r, Err(ConnectError::Fatal(e)) if e == "Não foi possível confirmar o seu ID.");
     assert!(rejected(net::login(&conn, &hello(forged, PROTOCOL_VERSION)).await));
 

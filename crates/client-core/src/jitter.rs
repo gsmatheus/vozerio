@@ -34,9 +34,12 @@ impl Jitter {
     pub fn push(&mut self, seq: u32, data: Bytes) {
         if self.started {
             if seq < self.next {
-                return; // chegou tarde
-            }
-            if seq - self.next > MAX_JUMP {
+                if self.playing && self.next - seq <= MAX_JUMP {
+                    return; // chegou tarde
+                }
+                // Entre falas, ou muito atrás: quem fala recomeçou a contagem (voltou à chamada).
+                *self = Self::default();
+            } else if seq - self.next > MAX_JUMP {
                 self.frames.clear();
                 self.playing = false;
                 self.next = seq;
@@ -154,6 +157,17 @@ mod tests {
         assert!(first[0] > 25);
         j.push(0, frame(0));
         assert!(!j.frames.contains_key(&0));
+    }
+
+    #[test]
+    fn quem_volta_a_contar_do_zero_e_ouvido() {
+        for spoken in [3, 1000] {
+            let mut j = Jitter::default();
+            (spoken..spoken + 3).for_each(|n| j.push(n, frame(n)));
+            while j.pop() != Playout::Silence {}
+            (0..3).for_each(|n| j.push(n, frame(n)));
+            assert_eq!(j.pop(), Playout::Frame(frame(0)), "depois de {spoken} quadros");
+        }
     }
 
     #[test]

@@ -304,14 +304,24 @@ impl App {
     }
 
     pub fn join_server(&mut self, view: &View) {
-        // O código aparece em duas partes na tela; os espaços não fazem parte dele.
-        let invite: String = self.invite.chars().filter(|c| c.is_alphanumeric()).collect();
-        if invite.is_empty() {
+        if self.invite.trim().is_empty() {
             self.invite_error = Some("Cole o código do convite.".into());
-        } else {
-            self.invite_error = None;
-            self.joining = true;
-            self.request_server(view, ClientMsg::JoinServer { invite });
+            return;
+        }
+        let before = view.snapshot.servers.iter().map(|s| s.id).collect();
+        match self.client.join(&self.invite) {
+            Ok(code) => {
+                self.invite_error = None;
+                // Quem já é membro só precisava do convite completo: o servidor não muda nada.
+                if let Some(server) = view.snapshot.servers.iter().find(|s| s.invite == code) {
+                    self.toast("Convite guardado.");
+                    self.go(Screen::Server(server.id));
+                } else {
+                    self.joining = true;
+                    self.before = Some(before);
+                }
+            }
+            Err(e) => self.invite_error = Some(e),
         }
     }
 
@@ -336,7 +346,7 @@ impl App {
         if view.snapshot.current_group == Some(group) {
             self.go(Screen::Call);
         } else {
-            self.client.send(ClientMsg::EnterGroup(group));
+            self.client.enter_group(group);
         }
     }
 

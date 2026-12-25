@@ -1,15 +1,16 @@
 //! Mensagens trocadas entre o app e o servidor do Vozerio.
 //!
 //! - Controle: um stream QUIC confiável, com mensagens `postcard` prefixadas por tamanho (u32 BE).
-//! - Voz: datagramas QUIC. App → servidor: `seq (u32 BE) + opus`.
-//!   Servidor → app: `falante (u32 BE) + seq (u32 BE) + opus`.
-//!   Um quadro com opus vazio marca o fim de um trecho de fala.
+//! - Voz: datagramas QUIC. App → servidor: `marcas (u8) + quadro SFrame`.
+//!   Servidor → app: `falante (u32 BE) + marcas (u8) + quadro SFrame`.
+//!   O quadro vai cifrado de ponta a ponta; as marcas ficam abertas, mas autenticadas.
+//! - Chaves: o MLS troca mensagens pelo stream de controle. O servidor só as ordena e repassa.
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 pub const DEFAULT_PORT: u16 = 4720;
 pub const ALPN: &[u8] = b"vozerio/1";
 
@@ -19,9 +20,18 @@ pub const AUTH_LABEL: &[u8] = b"EXPORTER-vozerio-auth-v1";
 /// Código de fechamento QUIC: o mesmo ID entrou por outra conexão.
 pub const CLOSE_REPLACED: u32 = 1;
 
-pub const MAX_CLIENT_MSG: usize = 4 * 1024;
+/// Antes de se identificar, a pessoa só manda a apresentação.
+pub const MAX_HELLO_MSG: usize = 4 * 1024;
+/// Uma troca de chaves de uma chamada cheia passa dos 10 KB.
+pub const MAX_CLIENT_MSG: usize = 64 * 1024;
 pub const MAX_SERVER_MSG: usize = 4 * 1024 * 1024;
 pub const MAX_OPUS_BYTES: usize = 1000;
+/// Um pedido de entrada nas chaves (pacote de chaves e assinatura do convite) tem uns 500 bytes.
+pub const MAX_JOIN_BYTES: usize = 2 * 1024;
+/// Marca de quadro que encerra um trecho de fala.
+pub const VOICE_END: u8 = 1;
+/// Marcas, cabeçalho SFrame (até 17 bytes), Opus e selo de 16 bytes.
+pub const MAX_VOICE_BYTES: usize = 1 + 17 + MAX_OPUS_BYTES + 16;
 pub const MAX_NAME_CHARS: usize = 32;
 
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -63,9 +73,13 @@ pub enum ClientMsg {
     DeleteServer(ServerId),
     CreateGroup { server: ServerId, name: String },
     DeleteGroup(GroupId),
-    EnterGroup(GroupId),
+    /// `join` é o pedido de entrada nas chaves da chamada, assinado com o segredo do convite.
+    /// `attempt` numera os pedidos da pessoa e volta em `CallStart`.
+    EnterGroup { group: GroupId, attempt: u32, join: Vec<u8> },
     LeaveGroup,
     SetMuted(bool),
+    /// Resposta a `CallChange`. `commit` vazio: não havia o que mudar.
+    CallCommit { group: GroupId, epoch: u64, commit: Vec<u8>, welcome: Vec<u8>, refused: Vec<UserId> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,6 +93,23 @@ pub enum ServerMsg {
     Speaking(Vec<SpeakerId>),
     /// Um pedido falhou, mas a conexão continua.
     Error(String),
+    /// Você é a primeira pessoa da chamada: crie as chaves.
+    CallStart { group: GroupId, attempt: u32 },
+    /// Troque as chaves para pôr e tirar estas pessoas.
+    CallChange { group: GroupId, epoch: u64, add: Vec<Joiner>, remove: Vec<UserId> },
+    /// Troca de chaves aceita. `mine`: foi você quem a fez.
+    CallCommit { group: GroupId, commit: Vec<u8>, mine: bool },
+    /// Você entrou nas chaves da chamada.
+    CallWelcome { group: GroupId, welcome: Vec<u8> },
+    /// A entrada na chamada não foi aceita.
+    CallRefused { group: GroupId, reason: String },
+}
+
+/// Alguém esperando entrar nas chaves de uma chamada.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Joiner {
+    pub user: UserId,
+    pub join: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

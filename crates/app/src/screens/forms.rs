@@ -72,7 +72,8 @@ impl App {
             id: "convite",
             label: "Código do convite",
             hint: "Cole aqui",
-            limit: 20,
+            // O convite completo tem 52 caracteres, mais os traços.
+            limit: 80,
             focus: false,
             action: "Entrar",
             kind: Kind::Paper,
