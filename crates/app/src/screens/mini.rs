@@ -46,6 +46,7 @@ impl App {
 
     pub fn leave_mini(&mut self, ctx: &Context) {
         let Some(mini) = self.mini.take() else { return };
+        self.leaving_mini = 8;
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::Normal));
         ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(SMALLEST));
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(mini.size));

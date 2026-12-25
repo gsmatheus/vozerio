@@ -35,8 +35,6 @@
   "system_default": "O padrão do sistema",
   "system_default_named": "O padrão do sistema ({name})",
   "test_sound": "Tocar um som de teste",
-  "hear_myself": "Ouvir minha voz",
-  "stop_hearing": "Parar de ouvir",
   "dark_mode": "Modo escuro",
   "language": "Idioma",
   "your_name": "Seu nome",
@@ -184,7 +182,6 @@
   "change_code_button": "Trocar código",
   "delete_room": "Apagar sala",
   "delete_room_text": "Quem estiver nela sai da conversa. Não dá para desfazer.",
-  "delete": "Apagar",
   "delete_named": "Apagar {name}",
   "new_room_text": "Salas separam conversas: uma para jogar, outra para papo.",
   "room_name_label": "Nome da sala",
@@ -218,7 +215,6 @@
   "invite_not_stored": "Não foi possível guardar a chave do grupo neste computador.",
   "invite_saved": "Convite guardado.",
   "invite_replaced": "Pessoa removida. O código de convite antigo parou de funcionar.",
-  "invite_missing": "O código de convite não está neste computador.",
   "refusal_no_new_servers": "Este servidor não aceita mais grupos novos.",
   "refusal_too_many_servers": "Muitos grupos criados a partir da sua rede. Tente mais tarde.",
   "refusal_server_limit": "Você já participa de {max} grupos.",
@@ -231,5 +227,9 @@
   "refusal_not_a_member": "Essa pessoa já não está neste grupo.",
   "refusal_owner_cannot_be_removed": "Quem criou o grupo não pode ser removido.",
   "refusal_stale_key": "A chave do grupo tinha acabado de mudar. Tente de novo.",
-  "id_tooltip": "Seu ID é {id}.\nEle fica em {path}. Guarde uma cópia desse arquivo para não perder seus grupos, e não o envie a ninguém."
+  "id_tooltip": "Seu ID é {id}.\nEle fica em {path}. Guarde uma cópia desse arquivo para não perder seus grupos, e não o envie a ninguém.",
+  "update_waiting": "O Vozerio {version} foi baixado. Ele será instalado quando você sair da chamada.",
+  "update_restarting": "Reiniciando para atualizar para o Vozerio {version}…",
+  "update_failed": "Saiu o Vozerio {version}, mas não foi possível instalá-lo sozinho. Baixe pelo GitHub.",
+  "updated": "Atualizado para o Vozerio {version}."
 }

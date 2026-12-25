@@ -35,8 +35,6 @@
   "system_default": "System default",
   "system_default_named": "System default ({name})",
   "test_sound": "Play a test sound",
-  "hear_myself": "Hear my voice",
-  "stop_hearing": "Stop listening",
   "dark_mode": "Dark mode",
   "language": "Language",
   "your_name": "Your name",
@@ -184,7 +182,6 @@
   "change_code_button": "Change code",
   "delete_room": "Delete room",
   "delete_room_text": "Whoever is in it leaves the conversation. This cannot be undone.",
-  "delete": "Delete",
   "delete_named": "Delete {name}",
   "new_room_text": "Rooms keep conversations apart: one for playing, one for chatting.",
   "room_name_label": "Room name",
@@ -218,7 +215,6 @@
   "invite_not_stored": "Could not save the group's key on this computer.",
   "invite_saved": "Invite saved.",
   "invite_replaced": "Person removed. The old invite code stopped working.",
-  "invite_missing": "The invite code is not on this computer.",
   "refusal_no_new_servers": "This server is not taking new groups.",
   "refusal_too_many_servers": "Too many groups created from your network. Try again later.",
   "refusal_server_limit": "You are already in {max} groups.",
@@ -231,5 +227,9 @@
   "refusal_not_a_member": "That person is no longer in this group.",
   "refusal_owner_cannot_be_removed": "Whoever created the group cannot be removed.",
   "refusal_stale_key": "The group's key had just changed. Try again.",
-  "id_tooltip": "Your ID is {id}.\nIt is kept in {path}. Keep a copy of that file so you don't lose your groups, and never send it to anyone."
+  "id_tooltip": "Your ID is {id}.\nIt is kept in {path}. Keep a copy of that file so you don't lose your groups, and never send it to anyone.",
+  "update_waiting": "Vozerio {version} is downloaded. It will be installed when you leave the call.",
+  "update_restarting": "Restarting to update to Vozerio {version}…",
+  "update_failed": "Vozerio {version} is out, but it could not install itself. Download it from GitHub.",
+  "updated": "Updated to Vozerio {version}."
 }

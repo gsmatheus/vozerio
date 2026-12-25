@@ -36,6 +36,7 @@ The interface comes in English (default) and Brazilian Portuguese.
   else carries on without doing anything.
 - **Light and dark themes**, with a layout that adapts from a narrow strip to a wide window.
 - **Reconnects by itself** when the server restarts or the network drops.
+- **Updates itself** from these releases when you open it, never in the middle of a call.
 
 ## Screenshots
 
@@ -116,6 +117,10 @@ The interface comes in English (default) and Brazilian Portuguese.
 
 Ready-to-run builds for Linux and Windows (x86_64) are on the
 [releases](https://github.com/gsmatheus/vozerio/releases) page. Extract the archive and open `vozerio`.
+
+From then on the app keeps itself up to date: on launch it downloads a newer release, checks that it is
+signed with the project's key, replaces itself and reopens. If the new one does not open, the previous one
+is put back. This needs a folder the app can write to.
 
 Windows may warn that it does not know the program, because it is not signed yet:
 click **More info** and then **Run anyway**.
@@ -280,7 +285,9 @@ Commits on `main` only run the tests. To release, with everything committed:
 ```
 
 It bumps the version, creates the `v0.0.5` tag and pushes it. GitHub then runs the tests, builds the
-Linux and Windows programs, publishes the server image, creates the release and notifies EasyPanel.
+Linux and Windows programs, publishes the server image, creates the release and notifies EasyPanel. The release includes a signed
+`update.json` that installed apps update themselves from, signed with the `VOZERIO_SIGNING_KEY` secret;
+its public half is in `crates/app/src/update.rs`.
 
 To ship an app that connects to a server without asking, set the repository variable
 `VOZERIO_DEFAULT_SERVER` to its address. The address then travels inside the public download.

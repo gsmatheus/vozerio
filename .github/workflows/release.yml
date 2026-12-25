@@ -107,12 +107,17 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           path: dist
           # Binaries only: the Docker image job leaves an artifact too.
           pattern: '*-x86_64'
           merge-multiple: true
+      - name: Sign what the app updates itself from
+        run: .github/update-manifest.sh dist "$GITHUB_REF_NAME"
+        env:
+          VOZERIO_SIGNING_KEY: ${{ secrets.VOZERIO_SIGNING_KEY }}
       - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "Vozerio $GITHUB_REF_NAME" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

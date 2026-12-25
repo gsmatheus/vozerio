@@ -4,6 +4,7 @@
 use super::Dialog;
 use crate::{
     i18n::{self, fill, t},
+    shape,
     theme::*,
     ui::{App, LEVEL_MAX, Mode, Side, meter},
     widgets::*,
@@ -171,7 +172,10 @@ impl App {
 
         let listening = testing || view.snapshot.current_group.is_some();
         let level = if listening { self.level() } else { 0.0 };
-        let level = ui.ctx().animate_value_with_time(Id::unique("volume"), level, 0.08);
+        let level = shape::follow(ui.ctx(), Id::unique("volume"), level);
+        if listening {
+            ui.ctx().request_repaint_after(shape::PACE);
+        }
         let full = (level * BARS as f32).round() as usize;
         let left = button.right() + 14.0;
         for i in 0..BARS {

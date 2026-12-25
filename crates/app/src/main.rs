@@ -9,6 +9,7 @@ mod screens;
 mod shape;
 mod theme;
 mod ui;
+mod update;
 mod widgets;
 
 use std::process::ExitCode;
