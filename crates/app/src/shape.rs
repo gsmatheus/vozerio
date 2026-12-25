@@ -3,11 +3,15 @@
 //! Hollow means microphone closed; filled, open; with echoes that swell and recede, speaking.
 
 use crate::{outlines::OUTLINES, theme::*};
-use eframe::egui::{Color32, Id, Mesh, Painter, Pos2, Rect, Shape, Stroke, Ui, Vec2, pos2, vec2};
+use eframe::egui::{Color32, Context, Id, Mesh, Painter, Pos2, Rect, Shape, Stroke, Ui, Vec2, pos2, vec2};
 use std::time::Duration;
 
 /// Side of the box the outlines were drawn in.
 const BOX: f32 = 124.0;
+
+/// How often what follows the sound is redrawn: about 30 times a second is enough for the echo to
+/// move smoothly, whatever the screen's refresh rate.
+pub const PACE: Duration = Duration::from_millis(30);
 
 /// Delay and duration, in milliseconds, of each shape's back-and-forth in the prototype.
 const BEAT: [(f32, f32); 9] = [
@@ -46,6 +50,17 @@ pub fn of(user: &[u8]) -> usize {
     ((h >> 32) % OUTLINES.len() as u64) as usize
 }
 
+/// Follows a level at the pace the screen is redrawn. `animate_value_with_time` would ask for a new
+/// frame at once on every change of volume, that is, all the time.
+pub fn follow(ctx: &Context, id: Id, target: f32) -> f32 {
+    let share = 1.0 - (-ctx.input(|i| i.unstable_dt).min(0.1) / 0.05).exp();
+    ctx.data_mut(|data| {
+        let value = data.get_temp_mut_or(id, target);
+        *value += (target - *value) * share;
+        *value
+    })
+}
+
 /// The side of the shape inside a box of side `side` of the design, which leaves
 /// room around it for the echo of someone speaking.
 pub fn in_box(side: f32) -> f32 {
@@ -81,7 +96,7 @@ pub fn paint(ui: &Ui, id: Id, center: Pos2, size: f32, shape: usize, voice: Voic
     let mut grown = 1.0;
     if amp > 0.0 {
         let beat = match voice.level {
-            Some(level) => ctx.animate_value_with_time(id.with("volume"), level.clamp(0.0, 1.0), 0.09),
+            Some(level) => follow(ctx, id.with("volume"), level.clamp(0.0, 1.0)),
             None => beat(shape, ctx.input(|i| i.time)),
         };
         let lerp = |a: f32, b: f32| a + (b - a) * beat;
@@ -91,7 +106,7 @@ pub fn paint(ui: &Ui, id: Id, center: Pos2, size: f32, shape: usize, voice: Voic
             fill(painter, &echo, middle, color.gamma_multiply(alpha * amp));
         }
         grown = 1.0 + 0.04 * beat * amp;
-        ctx.request_repaint_after(Duration::from_millis(16));
+        ctx.request_repaint_after(PACE);
     }
     fill(painter, &scaled(&points, middle, grown), middle, color);
 }

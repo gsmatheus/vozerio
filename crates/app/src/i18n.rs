@@ -27,7 +27,7 @@ texts! {
     refusal_name_invalid refusal_unexpected_message refusal_invalid_session refusal_unconfirmed_id
     refusal_no_new_people refusal_too_many_ids refusal_invite_not_found refusal_invalid_join
     refusal_key_timeout refusal_internal settings microphone output searching none_found system_default
-    system_default_named test_sound hear_myself stop_hearing dark_mode language your_name save name_changed
+    system_default_named test_sound dark_mode language your_name save name_changed
     name_changed_in_call server_address address_example connect cancel address_missing last_time now
     not_same_server server_changed_text do_not_connect trust_this_one getting_back dropped_now dropped_one
     dropped_many try_now where_do_you_meet type_the_address you no_output output_failed no_microphone
@@ -46,14 +46,15 @@ texts! {
     members_one members_other member_left created_it change_code delete_group leave_group leave_group_hint
     remove remove_named remove_title remove_text remove_lost_text delete_title delete_group_text leave_title
     change_code_title change_code_text change_code_lost_text change_code_button delete_room delete_room_text
-    delete delete_named new_room_text room_name_label room_name_example create_room other_group join_card_text
+    delete_named new_room_text room_name_label room_name_example create_room other_group join_card_text
     create_card create_card_text join_dialog_title join_dialog_text create_dialog_text name_dialog_text
     sensitivity sensitivity_hint sensitivity_auto sensitivity_all sensitivity_manual test_microphone stop_test
     hearing_you say_something advanced other_server default_server connecting_title connecting_text
-    trouble_title need_invite invite_incomplete invite_not_stored invite_saved invite_replaced invite_missing
+    trouble_title need_invite invite_incomplete invite_not_stored invite_saved invite_replaced
     refusal_no_new_servers refusal_too_many_servers refusal_server_limit refusal_group_limit
     refusal_owner_cannot_leave refusal_owner_only refusal_group_not_found refusal_group_full
     refusal_outdated_invite refusal_not_a_member refusal_owner_cannot_be_removed refusal_stale_key id_tooltip
+    update_waiting update_restarting update_failed updated
 }
 
 /// The catalog of each language, in the order of `Language::ALL`.

@@ -26,6 +26,13 @@ eframe = { version = "0.38", default-features = false, features = [
 # Without eframe's defaults, winit needs its own back (Wayland loaded only when needed).
 winit = "0.30"
 egui_extras = { version = "0.38", default-features = false, features = ["svg"] }
+# Updating from the GitHub releases: download, check the signature, unpack and replace the program.
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls.workspace = true
+ed25519-dalek.workspace = true
+sha2 = "0.10"
+semver = "1"
+flate2 = "1"
 
 # On Windows there is a second path, DirectX (wgpu), for machines without OpenGL 2.
 [target.'cfg(windows)'.dependencies]

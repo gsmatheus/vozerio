@@ -24,6 +24,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [profile.release]
 strip = true
+# A smaller binary that runs faster, for a slower build.
+lto = "fat"
+codegen-units = 1
 
 # Real-time sound needs optimization even in debug.
 [profile.dev.package."*"]

@@ -1,14 +1,16 @@
 //! The app's state and the path between screens. Each screen is drawn in `screens`.
 
 use crate::{
-    i18n,
+    i18n::{self, fill, t},
     screens::{Dialog, Page, Step},
     shape,
     theme::*,
+    update::{Update, Updater},
     widgets,
 };
 use eframe::egui::{
-    self, CentralPanel, CornerRadius, Frame, Id, Key, Modifiers, Order, PointerButton, Rect, Ui, UiBuilder, Visuals,
+    self, CentralPanel, CornerRadius, Frame, Id, Key, Modifiers, Order, PointerButton, Rect, Ui, UiBuilder, Vec2, ViewportCommand,
+    Visuals,
     pos2, vec2,
 };
 use std::{
@@ -17,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 use vozerio_client_core::{
-    Client, Profile, Status, View,
+    Client, Failure, Profile, Status, View,
     audio::{DeviceList, Engine, Problem},
     profile::{DEFAULT_SERVER, LOCAL_SERVER},
 };
@@ -25,7 +27,6 @@ use vozerio_protocol::{ClientMsg, GroupId, GroupInfo, Participant, ServerColor, 
 
 pub const LEVEL_MAX: f32 = 0.1;
 const TOAST_FOR: Duration = Duration::from_secs(6);
-const DISSOLVE: f64 = 0.15;
 
 /// What takes the whole window.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -91,7 +92,9 @@ pub struct App {
     pub address_open: bool,
     pub mode: Mode,
     scene: Option<Scene>,
-    changed_at: f64,
+    /// Size of the window on the last frame, and whether it changed on this one.
+    size: Vec2,
+    pub resized: bool,
     /// True on the first frame of a screen, to put the cursor in its field.
     pub opened: bool,
     pub name: String,
@@ -120,7 +123,10 @@ pub struct App {
     pub scan: Option<mpsc::Receiver<DeviceList>>,
     pub scan_at: Option<Instant>,
     pub menu: Option<Side>,
+    updater: Option<Updater>,
     pub mini: Option<crate::screens::Mini>,
+    /// Frames left to wait for the window to grow back from the mini one.
+    pub leaving_mini: u8,
     #[cfg(feature = "demo")]
     pub demo: Option<crate::demo::Demo>,
 }
@@ -146,7 +152,8 @@ impl App {
             address_open: false,
             mode: Mode::Middle,
             scene: None,
-            changed_at: 0.0,
+            size: Vec2::ZERO,
+            resized: false,
             opened: false,
             invite: String::new(),
             group_name: String::new(),
@@ -166,7 +173,9 @@ impl App {
             scan: None,
             scan_at: None,
             menu: None,
+            updater: None,
             mini: None,
+            leaving_mini: 0,
             #[cfg(feature = "demo")]
             demo: None,
         };
@@ -174,6 +183,7 @@ impl App {
         if crate::demo::load(ctx, &mut app) {
             return app;
         }
+        app.updater = Updater::start(ctx, app.profile.dir());
         // Without a built-in address, the first time starts by asking for it.
         app.address_open = DEFAULT_SERVER.is_none() && app.profile.settings.known_servers.is_empty();
         // The placeholder is not an address anyone was given: the field shows its example instead.
@@ -628,36 +638,49 @@ impl App {
         shape::Voice { closed: p.muted, speaking: speaking && !p.muted, level }
     }
 
+    // ---------- Updates ----------
+
+    /// Installs a newer version when nothing would be lost, and says what is going on.
+    fn update(&mut self, ctx: &egui::Context, view: &View) {
+        let Some(updater) = &mut self.updater else { return };
+        let free = view.snapshot.current_group.is_none() && self.dialog.is_none();
+        let refused = matches!(view.status, Status::Failed(Failure::VersionMismatch));
+        let (text, version) = match updater.frame(free, refused) {
+            None => return,
+            Some(Update::Close) => return ctx.send_viewport_cmd(ViewportCommand::Close),
+            Some(Update::Waiting(version)) => (&t().update_waiting, version),
+            Some(Update::Restarting(version)) => (&t().update_restarting, version),
+            Some(Update::Failed(version)) => (&t().update_failed, version),
+            Some(Update::Updated(version)) => (&t().updated, version),
+        };
+        self.toast(fill(text, &[("version", &version)]));
+    }
+
     // ---------- Frame ----------
 
     fn window(&mut self, ui: &mut Ui, view: &View) {
         let full = ui.max_rect();
         let p = pal(ui.ctx());
         ui.painter().rect_filled(full, CornerRadius::same(corner(ui)), p.paper);
+        // Coming back from the mini window, the first frames still have its size: drawing the screen
+        // in it would flash everything squeezed.
+        if self.leaving_mini > 0 {
+            self.leaving_mini -= 1;
+            if full.width() < SMALLEST.x - 1.0 || full.height() < SMALLEST.y - 1.0 {
+                ui.ctx().request_repaint();
+                return;
+            }
+        }
         widgets::drag_area(ui, full);
 
         self.mode = Mode::of(full.width());
         self.keys(ui, view);
         let scene = (self.stage(view), self.page, self.selected, self.in_room);
         self.opened = self.scene != Some(scene);
-        let now = ui.input(|i| i.time);
-        if self.opened {
-            self.changed_at = now;
-            self.scene = Some(scene);
-        }
-        // Demo captures must not catch the fade halfway.
-        let fade = if cfg!(feature = "demo") {
-            1.0
-        } else {
-            ((now - self.changed_at) / DISSOLVE).clamp(0.0, 1.0) as f32
-        };
-        if fade < 1.0 {
-            ui.ctx().request_repaint();
-        }
-        ui.scope_builder(UiBuilder::new().max_rect(full), |ui| {
-            ui.set_opacity(0.4 + 0.6 * fade);
-            self.screens(ui, full, view, scene.0);
-        });
+        self.scene = Some(scene);
+        self.resized = self.size != full.size();
+        self.size = full.size();
+        ui.scope_builder(UiBuilder::new().max_rect(full), |ui| self.screens(ui, full, view, scene.0));
         self.dialogs(ui, view);
         widgets::window_bar(ui, full, widgets::Bar { mini: view.snapshot.current_group.is_some() && scene.0 == Stage::Main })
             .into_iter()
@@ -668,11 +691,11 @@ impl App {
         widgets::resize_borders(ui, full);
     }
 
-    /// While something moves or the sound plays, frames keep coming.
+    /// What changes without an event of its own is looked at again: who is speaking and the meters.
+    /// Whatever is moving asks for its own frames.
     fn keep_painting(&self, ctx: &egui::Context, view: &View) {
-        if view.snapshot.current_group.is_some() || self.preview.is_some() || self.page == Page::Settings {
-            ctx.request_repaint_after(Duration::from_millis(50));
-        } else if matches!(view.status, Status::Connecting | Status::Reconnecting { .. }) {
+        let listening = view.snapshot.current_group.is_some() || self.preview.is_some() || self.page == Page::Settings;
+        if listening || matches!(view.status, Status::Connecting | Status::Reconnecting { .. }) {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
@@ -694,6 +717,7 @@ impl eframe::App for App {
         SHOWN.call_once(|| tracing::info!("first screen drawn"));
         let view = self.view();
         self.follow(&view);
+        self.update(ui.ctx(), &view);
         CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
             // Fixed positions: each screen decides where everything goes.
             ui.scope_builder(UiBuilder::new().max_rect(ui.max_rect()), |ui| {

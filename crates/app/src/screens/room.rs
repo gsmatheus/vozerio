@@ -342,8 +342,10 @@ impl App {
         let p = pal(ui.ctx());
         let ctx = ui.ctx().clone();
         let id = Id::unique(("in room", person.speaker));
-        let x = ctx.animate_value_with_time(id.with("x"), at.x, 0.2);
-        let size = ctx.animate_value_with_time(id.with("side"), grid.size, 0.2);
+        // Following a window being resized, the shapes would trail behind it.
+        let slide = if self.resized { 0.0 } else { 0.2 };
+        let x = ctx.animate_value_with_time(id.with("x"), at.x, slide);
+        let size = ctx.animate_value_with_time(id.with("side"), grid.size, slide);
         let now = ui.input(|i| i.time);
         let born = *self.born.entry(person.speaker).or_insert(now);
         let mut grown = ((now - born) / BIRTH).clamp(0.0, 1.0) as f32;
