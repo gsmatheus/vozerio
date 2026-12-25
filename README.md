@@ -22,7 +22,8 @@ The interface is currently in Brazilian Portuguese.
 ## Features
 
 - **No account.** Your computer creates a unique ID on first launch. There is no e-mail, phone number or password.
-- **Servers and groups.** Create a server, invite friends with a short code and split them into voice groups.
+- **Servers and groups.** Create a server, invite friends by copying its invite and split them into voice groups.
+- **End-to-end encrypted calls.** The server relays the voice but cannot listen to it.
 - **See who is talking.** Everyone gets a shape drawn from their ID, the same on every computer.
   Filled means the microphone is open, ripples mean they are speaking, and an outline means muted.
 - **One key to mute.** Press `M` during a call.
@@ -170,7 +171,8 @@ Run a single copy of the service: the database and the calls live inside it.
 </details>
 
 App and server must be on the same version. When updating, restart the server: old data is converted
-automatically.
+automatically. After updating from 0.0.x without encryption, the owner of each server copies the invite
+again and every member pastes it once under "Criar ou entrar".
 
 ## How it works
 
@@ -184,23 +186,34 @@ flowchart LR
 | Part | Folder | What it does |
 | --- | --- | --- |
 | Protocol | `crates/protocol` | Messages exchanged between app and server |
-| Server | `crates/server` | Checks the ID, stores servers and groups (SQLite) and relays voice |
-| App core | `crates/client-core` | Identity, connection, microphone, codec and playback |
+| Server | `crates/server` | Checks the ID, stores servers and groups (SQLite) and relays encrypted voice |
+| App core | `crates/client-core` | Identity, connection, encryption, microphone, codec and playback |
 | App | `crates/app` | Screens (egui) |
 
 - **Unique ID:** on first launch the app creates an Ed25519 key pair. The public key is your ID; the
   private key stays in `~/.config/vozerio/identity.key` (Linux) or
   `%APPDATA%\vozerio\identity.key` (Windows) and never leaves the computer. Lose the file and you lose
   the ID, so keep a copy. Anyone who copies it can pose as you.
-- **Voice:** Opus at 32 kbps over QUIC datagrams. The server copies each frame to the rest of the
-  group without decoding it.
-- **Security:** the connection to the server is encrypted (TLS 1.3) but not end-to-end: whoever runs
-  the server can access the voice. The app remembers the certificate on first connection and refuses
-  it if it changes.
+- **Voice:** Opus at a constant 32 kbps over QUIC datagrams. The server copies each frame to the rest
+  of the group and cannot decode it.
+- **End-to-end encryption:** each call is an [MLS](https://www.rfc-editor.org/rfc/rfc9420) group, and
+  every frame is encrypted with [SFrame](https://www.rfc-editor.org/rfc/rfc9605). Keys change whenever
+  someone joins or leaves. The list of people in a call comes from the key group, not from the server.
+- **The invite is a secret:** besides the code the server knows, it carries a 128-bit key that never
+  leaves your computers, and the server's certificate fingerprint. Without it nobody joins a call, not
+  even whoever runs the server. Send it only to people you want to hear you.
+- **Connection:** app and server talk over TLS 1.3. The app remembers the certificate on first
+  connection and refuses it if it changes.
+- **Abuse limits:** the server limits connections, new IDs and new servers per address and in total.
+  Some panels hide the visitor's address behind one of their own, so the per-address limits are
+  generous.
 
 ## Known limits
 
 - No echo cancellation: use headphones.
+- The server still knows who is in each group, their IP addresses, when they speak, and the names of
+  servers and groups. It can drop or delay a call, but not listen to it.
+- A member cannot be removed from a server yet, so anyone who has the invite can join its calls.
 - Networks that block UDP cannot connect.
 - The interface is only in Portuguese.
 - The mini window cannot stay on top on Wayland.

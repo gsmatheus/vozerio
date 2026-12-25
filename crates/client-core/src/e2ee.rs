@@ -1,0 +1,640 @@
+//! Criptografia de ponta a ponta da chamada.
+//!
+//! O MLS (RFC 9420) combina as chaves entre quem está na chamada e as troca a cada entrada ou saída.
+//! O SFrame (RFC 9605) cifra cada quadro de voz. O servidor só ordena e repassa bytes.
+//!
+//! O servidor também não pode pôr alguém na chamada por conta própria: todo pedido de entrada é
+//! assinado com o segredo do convite, e o mesmo segredo entra no cálculo das chaves (como PSK).
+
+use crate::invite::Secret;
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use ed25519_dalek::SigningKey;
+use openmls::prelude::{
+    tls_codec::{Deserialize as _, Serialize as _},
+    *,
+};
+use openmls::schedule::{ExternalPsk, Psk};
+use openmls_basic_credential::SignatureKeyPair;
+use openmls_rust_crypto::OpenMlsRustCrypto;
+use ring::hmac;
+use sframe::{
+    CipherSuite,
+    frame::{
+        EncryptedFrameView, FrameCounter, MediaFrame,
+        validation::{ReplayAttackProtection, Tolerance},
+    },
+    key::{DecryptionKey, EncryptionKey},
+    mls::{MlsExporter, MlsKeyId, MlsKeyIdBitRange},
+};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+use vozerio_protocol::*;
+/// O grupo de voz do servidor (o MLS tem um `GroupId` próprio).
+use vozerio_protocol::GroupId as RoomId;
+
+const SUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
+const FRAME_SUITE: CipherSuite = CipherSuite::AesGcm128Sha256;
+/// Por quanto tempo a chave anterior ainda abre quadros atrasados.
+const OLD_KEYS: Duration = Duration::from_secs(2);
+/// Quantos quadros fora de ordem são aceitos; mais antigo que isso é tratado como repetição.
+const REPLAY_WINDOW: usize = 256;
+const MAC_BYTES: usize = 32;
+
+/// Uma pessoa que está de fato nas chaves da chamada.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Person {
+    leaf: u32,
+    pub user: UserId,
+    pub name: String,
+}
+
+/// Resposta a um pedido de troca de chaves. `commit` vazio quer dizer que não havia o que mudar.
+#[derive(Default)]
+pub struct Commit {
+    pub commit: Vec<u8>,
+    pub welcome: Vec<u8>,
+    /// Quem pediu para entrar sem provar que tem o convite.
+    pub refused: Vec<UserId>,
+}
+
+/// A participação em uma chamada. Vive só na memória e é descartada na saída.
+pub struct Call {
+    /// Número do pedido de entrada, para reconhecer a resposta do servidor a ele.
+    pub attempt: u32,
+    pub group: RoomId,
+    me: UserId,
+    provider: OpenMlsRustCrypto,
+    signer: SignatureKeyPair,
+    credential: CredentialWithKey,
+    join_key: hmac::Key,
+    psk: Psk,
+    mls: Option<MlsGroup>,
+}
+
+impl Call {
+    /// Devolve também o pedido de entrada, que o servidor leva a quem já está na chamada.
+    pub fn new(
+        key: &SigningKey,
+        name: &str,
+        group: RoomId,
+        code: &str,
+        secret: &Secret,
+    ) -> Result<(Self, Vec<u8>)> {
+        let me = key.verifying_key().to_bytes();
+        let provider = OpenMlsRustCrypto::default();
+        // O ID da pessoa é a própria chave que assina as mensagens do grupo.
+        let signer = SignatureKeyPair::from_raw(SignatureScheme::ED25519, key.to_bytes().to_vec(), me.to_vec());
+        let credential = CredentialWithKey {
+            credential: BasicCredential::new(name.as_bytes().to_vec()).into(),
+            signature_key: me.to_vec().into(),
+        };
+
+        let master = hmac::Key::new(hmac::HMAC_SHA256, secret);
+        let derive = |label: &str| hmac::sign(&master, format!("vozerio {label} v1 {code}").as_bytes());
+        let join_key = hmac::Key::new(hmac::HMAC_SHA256, derive("entrada").as_ref());
+        let psk_id = [b"vozerio".as_slice(), &group.to_be_bytes()].concat();
+        let psk = Psk::External(ExternalPsk::new(psk_id));
+        let id = PreSharedKeyId::new(SUITE, provider.rand(), psk.clone())?;
+        id.store(&provider, derive("psk").as_ref()).map_err(|e| anyhow!("guardando a chave: {e}"))?;
+
+        let package = KeyPackage::builder().build(SUITE, &provider, &signer, credential.clone())?;
+        let mut join = package.key_package().tls_serialize_detached()?;
+        let tag = hmac::sign(&join_key, &signed_request(group, &me, &join));
+        join.extend_from_slice(tag.as_ref());
+
+        let call = Self { attempt: 0, group, me, provider, signer, credential, join_key, psk, mls: None };
+        Ok((call, join))
+    }
+
+    /// Há chaves: dá para falar e ouvir.
+    pub fn is_ready(&self) -> bool {
+        self.mls.is_some()
+    }
+
+    /// Primeira pessoa da chamada: cria o grupo de chaves.
+    pub fn start(&mut self) -> Result<()> {
+        ensure!(self.mls.is_none(), "as chaves desta chamada já existem");
+        let mut unique = [0; 16];
+        getrandom::fill(&mut unique).map_err(|e| anyhow!("gerador aleatório: {e}"))?;
+        let id = [self.group_prefix(), unique.to_vec()].concat();
+        let config = config();
+        self.mls = Some(MlsGroup::new_with_group_id(
+            &self.provider,
+            &self.signer,
+            &config,
+            openmls::group::GroupId::from_slice(&id),
+            self.credential.clone(),
+        )?);
+        Ok(())
+    }
+
+    /// Põe e tira pessoas. O resultado só vale depois que o servidor confirmar (`apply` com `mine`).
+    pub fn commit(&mut self, add: &[Joiner], remove: &[UserId]) -> Result<Commit> {
+        let mut refused = Vec::new();
+        let mut packages: Vec<(UserId, KeyPackage)> = Vec::new();
+        for Joiner { user, join } in add {
+            match self.check_request(user, join) {
+                Some(package) => {
+                    packages.retain(|(u, _)| u != user);
+                    packages.push((*user, package));
+                }
+                None => refused.push(*user),
+            }
+        }
+
+        let mls = self.mls.as_mut().context("chamada sem chaves")?;
+        mls.clear_pending_commit(self.provider.storage())?;
+        let own = mls.own_leaf_index();
+        // Quem entra de novo substitui a própria entrada anterior.
+        let removals: Vec<LeafNodeIndex> = mls
+            .members()
+            .filter(|m| m.index != own)
+            .filter(|m| {
+                remove.iter().any(|u| m.signature_key == u) || packages.iter().any(|(u, _)| m.signature_key == u)
+            })
+            .map(|m| m.index)
+            .collect();
+        if removals.is_empty() && packages.is_empty() {
+            return Ok(Commit { refused, ..Default::default() });
+        }
+
+        let psk = PreSharedKeyId::new(SUITE, self.provider.rand(), self.psk.clone())?;
+        let (commit, welcome, _) = mls
+            .commit_builder()
+            .propose_removals(removals)
+            .propose_adds(packages.into_iter().map(|(_, p)| p))
+            .propose_psks([psk])?
+            .load_psks(self.provider.storage())?
+            .build(self.provider.rand(), self.provider.crypto(), &self.signer, |_| true)?
+            .stage_commit(&self.provider)?
+            .into_messages();
+        Ok(Commit {
+            commit: commit.tls_serialize_detached()?,
+            welcome: welcome.map(|w| w.tls_serialize_detached()).transpose()?.unwrap_or_default(),
+            refused,
+        })
+    }
+
+    /// O pedido tem a assinatura do convite e é de quem o servidor diz que é?
+    fn check_request(&self, user: &UserId, join: &[u8]) -> Option<KeyPackage> {
+        let (package, tag) = join.split_at_checked(join.len().checked_sub(MAC_BYTES)?)?;
+        hmac::verify(&self.join_key, &signed_request(self.group, user, package), tag).ok()?;
+        let package = KeyPackageIn::tls_deserialize_exact(package)
+            .ok()?
+            .validate(self.provider.crypto(), ProtocolVersion::Mls10)
+            .ok()?;
+        (package.ciphersuite() == SUITE && package.leaf_node().signature_key().as_slice() == user)
+            .then_some(package)
+    }
+
+    /// Aplica a troca de chaves que o servidor ordenou. Sem grupo ainda, não há o que aplicar.
+    pub fn apply(&mut self, commit: &[u8], mine: bool) -> Result<()> {
+        let psk = self.psk.clone();
+        let Some(mls) = self.mls.as_mut() else { return Ok(()) };
+        if mine {
+            mls.merge_pending_commit(&self.provider)?;
+        } else {
+            mls.clear_pending_commit(self.provider.storage())?;
+            let message = MlsMessageIn::tls_deserialize_exact(commit)?.try_into_protocol_message()?;
+            let processed = mls.process_message(&self.provider, message)?;
+            // Só quem já está no grupo muda o grupo: nada de entrada por fora.
+            ensure!(matches!(processed.sender(), Sender::Member(_)), "troca de chaves de fora do grupo");
+            let ProcessedMessageContent::StagedCommitMessage(staged) = processed.into_content() else {
+                bail!("mensagem de grupo inesperada");
+            };
+            ensure!(
+                staged.psk_proposals().any(|p| p.psk_proposal().psk().psk() == &psk),
+                "troca de chaves sem o segredo do convite"
+            );
+            mls.merge_staged_commit(&self.provider, *staged)?;
+        }
+        ensure!(mls.is_active(), "você saiu das chaves desta chamada");
+        Ok(())
+    }
+
+    /// Entra no grupo de quem já estava na chamada. `false`: o convite não era para este pedido.
+    pub fn join(&mut self, welcome: &[u8]) -> Result<bool> {
+        // Já nas chaves: um segundo convite não as troca.
+        if self.mls.is_some() {
+            return Ok(false);
+        }
+        let MlsMessageBodyIn::Welcome(welcome) = MlsMessageIn::tls_deserialize_exact(welcome)?.extract() else {
+            bail!("convite de grupo inesperado");
+        };
+        let config = config();
+        let processed = match ProcessedWelcome::new_from_welcome(&self.provider, config.join_config(), welcome) {
+            Err(WelcomeError::NoMatchingKeyPackage) => return Ok(false),
+            processed => processed?,
+        };
+        // Sem a PSK, qualquer um (o servidor inclusive) poderia montar um grupo e nos chamar.
+        ensure!(
+            processed.psks().iter().any(|p| p.psk() == &self.psk),
+            "grupo montado sem o segredo do convite"
+        );
+        let staged = processed.into_staged_welcome(&self.provider, None)?;
+        let context = staged.group_context();
+        ensure!(context.ciphersuite() == SUITE, "cifra diferente da esperada");
+        ensure!(context.group_id().as_slice().starts_with(&self.group_prefix()), "grupo de outra chamada");
+        ensure!(context.extensions().external_senders().is_none(), "grupo aberto a mensagens de fora");
+        self.mls = Some(staged.into_group(&self.provider)?);
+        Ok(true)
+    }
+
+    fn group_prefix(&self) -> Vec<u8> {
+        [b"vozerio".as_slice(), &self.group.to_be_bytes()].concat()
+    }
+
+    /// Quem está nas chaves agora, inclusive você.
+    pub fn people(&self) -> Vec<Person> {
+        let Some(mls) = &self.mls else { return Vec::new() };
+        mls.members()
+            .filter_map(|m| {
+                let user = UserId::try_from(m.signature_key.as_slice()).ok()?;
+                let name = BasicCredential::try_from(m.credential).ok()?;
+                let name = std::str::from_utf8(name.identity()).ok().and_then(|n| clean_name(n).ok());
+                Some(Person { leaf: m.index.u32(), user, name: name.unwrap_or_else(|| short_id(&user)) })
+            })
+            .collect()
+    }
+
+    /// As chaves dos quadros no momento atual do grupo.
+    fn epoch_keys(&self) -> Result<Option<Epoch>> {
+        let Some(mls) = &self.mls else { return Ok(None) };
+        let exporter = Exporter(mls, &self.provider);
+        let bits = MlsKeyIdBitRange::new(8, 8);
+        let (mut send, mut receive) = (None, HashMap::new());
+        for person in self.people() {
+            let id = MlsKeyId::try_new(0u64, mls.epoch().as_u64(), u64::from(person.leaf), bits)?;
+            if person.user == self.me {
+                send = Some(EncryptionKey::derive_from_mls(FRAME_SUITE, &exporter, id)?);
+            } else {
+                let key = DecryptionKey::derive_from_mls(FRAME_SUITE, &exporter, id)?;
+                let replay = ReplayAttackProtection::new(id.into(), Tolerance::try_new(REPLAY_WINDOW)?);
+                receive.insert(id.into(), Remote { user: person.user, key, replay });
+            }
+        }
+        let send = send.context("você não está no grupo")?;
+        Ok(self.moment().map(|moment| Epoch { moment, sent: None, send, receive }))
+    }
+
+    fn moment(&self) -> Option<(Vec<u8>, u64)> {
+        let mls = self.mls.as_ref()?;
+        Some((mls.group_id().as_slice().to_vec(), mls.epoch().as_u64()))
+    }
+}
+
+/// Bytes que o pedido de entrada assina: a chamada, a pessoa e o pacote de chaves.
+fn signed_request(group: RoomId, user: &UserId, package: &[u8]) -> Vec<u8> {
+    [group.to_be_bytes().as_slice(), user, package].concat()
+}
+
+fn config() -> MlsGroupCreateConfig {
+    MlsGroupCreateConfig::builder()
+        .ciphersuite(SUITE)
+        // O servidor não lê nem as trocas de chave.
+        .wire_format_policy(PURE_CIPHERTEXT_WIRE_FORMAT_POLICY)
+        .use_ratchet_tree_extension(true)
+        .build()
+}
+
+struct Exporter<'a>(&'a MlsGroup, &'a OpenMlsRustCrypto);
+
+impl MlsExporter for Exporter<'_> {
+    type BaseKey = Vec<u8>;
+    type Error = ExportSecretError;
+
+    fn export_secret(&self, label: &str, context: &[u8], length: usize) -> Result<Vec<u8>, ExportSecretError> {
+        Ok(self.0.export_secret(self.1.crypto(), label, context, length)?.as_slice().to_vec())
+    }
+}
+
+struct Remote {
+    user: UserId,
+    key: DecryptionKey,
+    replay: ReplayAttackProtection,
+}
+
+struct Epoch {
+    /// Grupo de chaves e época: diz se duas trocas deram nas mesmas chaves.
+    moment: (Vec<u8>, u64),
+    /// Último número cifrado com `send`.
+    sent: Option<u32>,
+    send: EncryptionKey,
+    receive: HashMap<u64, Remote>,
+}
+
+/// O número do quadro vem do áudio, que nunca o reinicia: a mesma chave não repete número.
+struct Number(u64);
+
+impl FrameCounter for Number {
+    type Error = std::convert::Infallible;
+
+    fn try_next(&mut self) -> Result<u64, Self::Error> {
+        Ok(self.0)
+    }
+}
+
+/// O número com que o mixer e a tela conhecem alguém da chamada. Sai do ID, que as chaves provam, e
+/// não do que o servidor diz. O bit mais alto o separa dos números dados pelo servidor.
+pub fn mixer_id(user: &UserId) -> SpeakerId {
+    let [a, b, c, d, ..] = *user;
+    SpeakerId::from_be_bytes([a, b, c, d]) | 1 << 31
+}
+
+/// Cifra e abre os quadros. Sem chaves, nada sai e nada toca.
+#[derive(Default)]
+pub struct Media {
+    current: Option<Epoch>,
+    old: Option<(Instant, Epoch)>,
+}
+
+impl Media {
+    /// Passa a usar as chaves atuais da chamada. Se são as mesmas, nada muda: refazê-las esqueceria
+    /// os quadros já vistos, e uma repetição passaria.
+    pub fn rotate(&mut self, call: &Call) -> Result<()> {
+        if self.current.as_ref().map(|e| &e.moment) == call.moment().as_ref() {
+            return Ok(());
+        }
+        let next = call.epoch_keys()?;
+        let mut previous = self.current.take();
+        if let (Some(previous), Some(next)) = (&mut previous, &next) {
+            // Quem saiu não é mais ouvido, nem com a chave antiga.
+            previous.receive.retain(|_, r| next.receive.values().any(|n| n.user == r.user));
+        }
+        self.old = previous.map(|e| (Instant::now() + OLD_KEYS, e));
+        self.current = next;
+        Ok(())
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Recebe `seq + opus` e devolve o datagrama cifrado, `marcas + sframe`. O número só pode
+    /// crescer: repetir um com a mesma chave quebraria a cifra.
+    pub fn seal(&mut self, plain: &[u8]) -> Option<Vec<u8>> {
+        let epoch = self.current.as_mut()?;
+        let (seq, opus) = plain.split_first_chunk::<4>()?;
+        let seq = u32::from_be_bytes(*seq);
+        if epoch.sent.is_some_and(|last| seq <= last) {
+            return None;
+        }
+        epoch.sent = Some(seq);
+        let flags = if opus.is_empty() { VOICE_END } else { 0 };
+        let mut number = Number(seq.into());
+        let frame = MediaFrame::try_with_meta_data(&mut number, opus, [flags]).ok()?;
+        Some(frame.encrypt(&epoch.send).ok()?.as_ref().to_vec())
+    }
+
+    /// Recebe `falante + marcas + sframe` e devolve `falante + seq + opus`. Quem falou é decidido
+    /// pela chave que abriu o quadro, não pelo que o servidor escreveu na frente.
+    pub fn open(&mut self, packet: &[u8]) -> Option<Vec<u8>> {
+        let (flags, sealed) = packet.get(4..)?.split_at_checked(1)?;
+        let frame = EncryptedFrameView::try_with_meta_data(sealed, flags).ok()?;
+        let id = frame.header().key_id();
+        if self.old.as_ref().is_some_and(|(until, _)| *until < Instant::now()) {
+            self.old = None;
+        }
+        let old = self.old.as_mut().map(|(_, e)| e);
+        // Os bits da época podem coincidir entre chaves; vale a que abrir.
+        for epoch in [self.current.as_mut(), old].into_iter().flatten() {
+            let Some(remote) = epoch.receive.get_mut(&id) else { continue };
+            let Ok(opened) = frame.validated_decrypt(&remote.key, &mut remote.replay) else { continue };
+            let seq = u32::try_from(opened.counter()).ok()?;
+            let opus = if flags[0] & VOICE_END == 0 { opened.payload() } else { &[] };
+            return Some([&mixer_id(&remote.user).to_be_bytes()[..], &seq.to_be_bytes(), opus].concat());
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CODE: &str = "K7QF2MXR9T";
+    const SECRET: Secret = [42; 16];
+    const ROOM: RoomId = 7;
+
+    struct Member {
+        call: Call,
+        media: Media,
+        user: UserId,
+        join: Vec<u8>,
+        seq: u32,
+    }
+
+    fn member_with(n: u8, secret: Secret) -> Member {
+        let key = SigningKey::from_bytes(&[n; 32]);
+        let (call, join) = Call::new(&key, &format!("Pessoa {n}"), ROOM, CODE, &secret).unwrap();
+        Member { call, media: Media::default(), user: key.verifying_key().to_bytes(), join, seq: 0 }
+    }
+
+    fn member(n: u8) -> Member {
+        member_with(n, SECRET)
+    }
+
+    impl Member {
+        fn request(&self) -> Joiner {
+            Joiner { user: self.user, join: self.join.clone() }
+        }
+
+        /// O quadro como o servidor o entregaria, com o número do falante na frente.
+        fn says(&mut self, speaker: SpeakerId, opus: &[u8]) -> Vec<u8> {
+            self.seq += 1;
+            let sealed = self.media.seal(&[&self.seq.to_be_bytes()[..], opus].concat()).unwrap();
+            [&speaker.to_be_bytes()[..], &sealed].concat()
+        }
+
+        fn rotate(&mut self) {
+            self.media.rotate(&self.call).unwrap();
+        }
+    }
+
+    fn heard(from: &Member, seq: u32, opus: &[u8]) -> Option<Vec<u8>> {
+        Some([&mixer_id(&from.user).to_be_bytes()[..], &seq.to_be_bytes(), opus].concat())
+    }
+
+    /// Ana começa a chamada e põe Bia para dentro, como o servidor pediria.
+    fn pair() -> (Member, Member) {
+        let (mut ana, mut bia) = (member(1), member(2));
+        ana.call.start().unwrap();
+        let change = ana.call.commit(&[bia.request()], &[]).unwrap();
+        assert!(change.refused.is_empty());
+        ana.call.apply(&change.commit, true).unwrap();
+        assert!(bia.call.join(&change.welcome).unwrap());
+        ana.rotate();
+        bia.rotate();
+        (ana, bia)
+    }
+
+    #[test]
+    fn chamada_entra_e_sai_gente() {
+        let (mut ana, mut bia) = pair();
+        let frame = ana.says(1, b"oi da ana");
+        assert_eq!(bia.media.open(&frame), heard(&ana, 1, b"oi da ana"));
+        let frame = bia.says(2, b"oi da bia");
+        assert_eq!(ana.media.open(&frame), heard(&bia, 1, b"oi da bia"));
+        let frame = ana.says(1, b"");
+        assert_eq!(bia.media.open(&frame), heard(&ana, 2, b""), "fim de fala");
+
+        let mut caio = member(3);
+        let change = ana.call.commit(&[caio.request()], &[]).unwrap();
+        ana.call.apply(&change.commit, true).unwrap();
+        bia.call.apply(&change.commit, false).unwrap();
+        assert!(caio.call.join(&change.welcome).unwrap());
+        for m in [&mut ana, &mut bia, &mut caio] {
+            m.rotate();
+        }
+        let names: Vec<_> = bia.call.people().into_iter().map(|p| p.name).collect();
+        assert_eq!(names, ["Pessoa 1", "Pessoa 2", "Pessoa 3"]);
+        let frame = caio.says(3, b"cheguei");
+        assert_eq!(ana.media.open(&frame), heard(&caio, 1, b"cheguei"));
+        assert_eq!(bia.media.open(&frame), heard(&caio, 1, b"cheguei"));
+
+        // Bia sai: a chave nova não chega a ela, e ela deixa de ser ouvida.
+        let change = caio.call.commit(&[], &[bia.user]).unwrap();
+        caio.call.apply(&change.commit, true).unwrap();
+        ana.call.apply(&change.commit, false).unwrap();
+        ana.rotate();
+        caio.rotate();
+        let after = ana.says(1, b"sem a bia");
+        assert_eq!(caio.media.open(&after), heard(&ana, 3, b"sem a bia"));
+        assert_eq!(bia.media.open(&after), None);
+        assert_eq!(ana.media.open(&bia.says(2, b"ainda aqui")), None);
+    }
+
+    #[test]
+    fn quem_volta_substitui_a_entrada_antiga() {
+        let (mut ana, bia) = pair();
+        let mut again = member(2);
+        let change = ana.call.commit(&[again.request()], &[bia.user]).unwrap();
+        ana.call.apply(&change.commit, true).unwrap();
+        assert!(again.call.join(&change.welcome).unwrap());
+        ana.rotate();
+        again.rotate();
+        assert_eq!(ana.call.people().len(), 2);
+        let frame = again.says(9, b"voltei");
+        assert_eq!(ana.media.open(&frame), heard(&again, 1, b"voltei"));
+    }
+
+    #[test]
+    fn recusa_quem_nao_tem_o_convite() {
+        let (mut ana, _bia) = pair();
+        // Outro segredo: é o que o servidor, ou quem só viu o código, conseguiria montar.
+        let ghost = member_with(3, [1; 16]);
+        // Pedido verdadeiro apresentado em nome de outra pessoa.
+        let caio = member(4);
+        let stolen = Joiner { user: ghost.user, join: caio.join.clone() };
+        let short = Joiner { user: caio.user, join: vec![1; 10] };
+        let change = ana.call.commit(&[ghost.request(), stolen, short], &[]).unwrap();
+        assert_eq!(change.refused, [ghost.user, ghost.user, caio.user]);
+        assert!(change.commit.is_empty() && change.welcome.is_empty());
+        assert_eq!(ana.call.people().len(), 2);
+    }
+
+    #[test]
+    fn recusa_grupo_montado_pelo_servidor() {
+        let victim_key = SigningKey::from_bytes(&[2; 32]);
+        let (mut victim, join) = Call::new(&victim_key, "Bia", ROOM, CODE, &SECRET).unwrap();
+        // O servidor monta um grupo próprio, com o prefixo certo, e põe o pedido dela lá dentro.
+        let mut fake = member_with(9, [0; 16]);
+        fake.call.start().unwrap();
+        let package = KeyPackageIn::tls_deserialize_exact(&join[..join.len() - MAC_BYTES])
+            .unwrap()
+            .validate(fake.call.provider.crypto(), ProtocolVersion::Mls10)
+            .unwrap();
+        let (_, welcome, _) = fake
+            .call
+            .mls
+            .as_mut()
+            .unwrap()
+            .add_members(&fake.call.provider, &fake.call.signer, &[package])
+            .unwrap();
+        assert!(victim.join(&welcome.tls_serialize_detached().unwrap()).is_err());
+        assert!(!victim.is_ready());
+
+        // Agora com uma chave extra de mesmo nome, mas tirada de um segredo inventado.
+        let (mut victim, join) = Call::new(&victim_key, "Bia", ROOM, CODE, &SECRET).unwrap();
+        let package = KeyPackageIn::tls_deserialize_exact(&join[..join.len() - MAC_BYTES])
+            .unwrap()
+            .validate(fake.call.provider.crypto(), ProtocolVersion::Mls10)
+            .unwrap();
+        let mut fake = member_with(9, [0; 16]);
+        fake.call.start().unwrap();
+        let call = &mut fake.call;
+        let psk = PreSharedKeyId::new(SUITE, call.provider.rand(), call.psk.clone()).unwrap();
+        let (_, welcome, _) = call
+            .mls
+            .as_mut()
+            .unwrap()
+            .commit_builder()
+            .propose_adds([package])
+            .propose_psks([psk])
+            .unwrap()
+            .load_psks(call.provider.storage())
+            .unwrap()
+            .build(call.provider.rand(), call.provider.crypto(), &call.signer, |_| true)
+            .unwrap()
+            .stage_commit(&call.provider)
+            .unwrap()
+            .into_messages();
+        assert!(victim.join(&welcome.unwrap().tls_serialize_detached().unwrap()).is_err());
+        assert!(!victim.is_ready());
+    }
+
+    #[test]
+    fn recusa_troca_de_chaves_sem_o_segredo() {
+        let (mut ana, mut bia) = pair();
+        let caio = member(3);
+        let package = ana.call.check_request(&caio.user, &caio.join).unwrap();
+        let mls = ana.call.mls.as_mut().unwrap();
+        let (commit, ..) = mls.add_members(&ana.call.provider, &ana.call.signer, &[package]).unwrap();
+        assert!(bia.call.apply(&commit.tls_serialize_detached().unwrap(), false).is_err());
+        assert_eq!(bia.call.people().len(), 2);
+    }
+
+    #[test]
+    fn recusa_quadro_alterado_repetido_ou_sem_cifra() {
+        let (mut ana, mut bia) = pair();
+        let frame = ana.says(1, b"segredo de verdade");
+        assert!(!frame.windows(7).any(|w| w == b"segredo"), "o servidor não pode ler o áudio");
+
+        for i in 4..frame.len() {
+            let mut bad = frame.clone();
+            bad[i] ^= 1;
+            assert_eq!(bia.media.open(&bad), None, "byte {i} alterado");
+        }
+        // Trocar o falante que o servidor escreveu não muda quem de fato falou.
+        let mut relabeled = frame.clone();
+        relabeled[3] = 2;
+        assert_eq!(bia.media.open(&relabeled), heard(&ana, 1, b"segredo de verdade"));
+        assert_eq!(bia.media.open(&frame), None, "repetido");
+        // Uma troca que não mudou nada não faz a repetição voltar a passar.
+        bia.rotate();
+        assert_eq!(bia.media.open(&frame), None, "repetido depois de rever as chaves");
+        // Nem o próprio app cifra duas vezes com o mesmo número.
+        assert!(ana.media.seal(&[0, 0, 0, 1, 9]).is_none());
+        assert!(ana.call.start().is_err(), "as chaves não são recriadas");
+
+        let plain = [&1u32.to_be_bytes()[..], &[0], &50u32.to_be_bytes(), b"voz sem cifra"].concat();
+        assert_eq!(bia.media.open(&plain), None);
+        for junk in [&[][..], &[0, 0, 0, 1], &[0, 0, 0, 1, 0]] {
+            assert_eq!(bia.media.open(junk), None);
+        }
+        // Devolver a própria voz à dona não passa.
+        assert_eq!(ana.media.open(&frame), None);
+    }
+
+    #[test]
+    fn sem_chaves_nada_sai_nem_entra() {
+        let mut ana = member(1);
+        ana.media.rotate(&ana.call).unwrap();
+        assert_eq!(ana.media.seal(&[0, 0, 0, 1, 9]), None);
+        assert_eq!(ana.media.open(&[0, 0, 0, 1, 0, 1, 2, 3]), None);
+        ana.call.apply(b"qualquer coisa", false).unwrap();
+        assert!(ana.call.join(b"qualquer coisa").is_err());
+    }
+}

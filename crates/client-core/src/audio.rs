@@ -70,6 +70,8 @@ pub struct AudioShared {
     /// Devolve a própria voz no fone, depois do corte de ruído.
     pub hear_myself: AtomicBool,
     chime: AtomicBool,
+    /// Não abre microfone nem saída; os testes de chamada usam para não mexer no som da máquina.
+    pub no_devices: AtomicBool,
 }
 
 impl AudioShared {
@@ -142,6 +144,7 @@ impl AudioShared {
 pub struct Engine {
     voice: SyncSender<Bytes>,
     stop: Arc<AtomicBool>,
+    flush: Arc<AtomicBool>,
 }
 
 impl Engine {
@@ -150,12 +153,25 @@ impl Engine {
         let (voice, packets) = sync_channel(256);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
+        let flush = Arc::new(AtomicBool::new(false));
+        let flush_flag = flush.clone();
         let mut capture = Capture::new()?;
         std::thread::Builder::new().name("vozerio-audio".into()).spawn(move || {
             let mut devices = Devices::default();
             let mut mixer = Mixer::default();
             while !stop_flag.load(Relaxed) {
-                devices.ensure_open(&shared);
+                if !shared.no_devices.load(Relaxed) {
+                    devices.ensure_open(&shared);
+                }
+                if flush_flag.swap(false, Relaxed) {
+                    while packets.try_recv().is_ok() {}
+                    mixer.voices.clear();
+                    mixer.myself.clear();
+                    if let Some(input) = &mut devices.input {
+                        input.read(&mut capture.pending);
+                    }
+                    capture.reset();
+                }
                 if shared.chime.swap(false, Relaxed) {
                     mixer.chime = Some(0);
                 }
@@ -182,7 +198,12 @@ impl Engine {
             *shared.mic_problem.lock().unwrap() = None;
             *shared.output_problem.lock().unwrap() = None;
         })?;
-        Ok(Self { voice, stop })
+        Ok(Self { voice, stop, flush })
+    }
+
+    /// Esquece o que está captado e na fila para tocar.
+    pub fn flush(&self) {
+        self.flush.store(true, Relaxed);
     }
 
     /// Entrega um pacote vindo do servidor (`falante + seq + opus`).
@@ -215,7 +236,17 @@ impl Capture {
         encoder.set_bitrate(Bitrate::Bits(BITRATE))?;
         encoder.set_inband_fec(true)?;
         encoder.set_packet_loss_perc(10)?;
+        // Taxa constante: o tamanho dos pacotes cifrados não revela o que está sendo dito.
+        encoder.set_vbr(false)?;
         Ok(Self { encoder, pending: Vec::new(), open_until: None, buf: [0; MAX_OPUS_BYTES] })
+    }
+
+    fn reset(&mut self) {
+        self.pending.clear();
+        self.open_until = None;
+        if let Err(e) = self.encoder.reset_state() {
+            tracing::warn!("reiniciando o codificador: {e}");
+        }
     }
 
     fn run(&mut self, input: &mut Input, shared: &AudioShared, mixer: &mut Mixer, send: &impl Fn(Bytes)) {

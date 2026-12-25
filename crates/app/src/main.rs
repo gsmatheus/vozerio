@@ -78,7 +78,7 @@ fn open(directx: bool) -> eframe::Result {
             logging::graphics(cc);
             let profile = Profile::load_default()?;
             let ctx = cc.egui_ctx.clone();
-            let client = Client::start(profile.key().clone(), move || ctx.request_repaint())?;
+            let client = Client::start(profile.key().clone(), profile.dir(), move || ctx.request_repaint())?;
             let mut app = ui::App::new(&cc.egui_ctx, profile, client);
             app.opaque = directx;
             Ok(Box::new(app))

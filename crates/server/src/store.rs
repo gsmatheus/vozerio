@@ -79,6 +79,18 @@ impl Store {
         Ok(())
     }
 
+    pub fn user_exists(&self, user: &UserId) -> Result<bool> {
+        Ok(self.db.query_row("SELECT EXISTS (SELECT 1 FROM users WHERE id = ?1)", [user], |r| r.get(0))?)
+    }
+
+    pub fn user_count(&self) -> Result<i64> {
+        Ok(self.db.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?)
+    }
+
+    pub fn server_count(&self) -> Result<i64> {
+        Ok(self.db.query_row("SELECT COUNT(*) FROM servers", [], |r| r.get(0))?)
+    }
+
     pub fn create_server(&mut self, owner: &UserId, name: &str, color: ServerColor) -> Result<ServerId> {
         self.check_server_limit(owner)?;
         let invite = new_invite()?;
@@ -108,12 +120,12 @@ impl Store {
         Ok(id)
     }
 
-    pub fn leave_server(&self, user: &UserId, server: ServerId) -> Result<()> {
+    /// `false`: a pessoa não estava nele, e nada mudou.
+    pub fn leave_server(&self, user: &UserId, server: ServerId) -> Result<bool> {
         if self.is_owner(server, user)? {
             bail!("Quem criou o servidor não pode sair dele; apague o servidor.");
         }
-        self.db.execute("DELETE FROM members WHERE server = ?1 AND user = ?2", params![server, user])?;
-        Ok(())
+        Ok(self.db.execute("DELETE FROM members WHERE server = ?1 AND user = ?2", params![server, user])? > 0)
     }
 
     pub fn delete_server(&self, user: &UserId, server: ServerId) -> Result<()> {
@@ -160,12 +172,12 @@ impl Store {
 
     /// Dados gravados do servidor; presença (`online`, `participants`) é preenchida por quem chama.
     pub fn server_info(&self, server: ServerId, viewer: &UserId) -> Result<ServerInfo> {
-        let (name, invite, owner, color): (String, String, UserId, usize) = self.db.query_row(
+        let (name, invite, owner, color): (String, String, UserId, u32) = self.db.query_row(
             "SELECT name, invite, owner, color FROM servers WHERE id = ?1",
             [server],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;
-        let color = ServerColor::ALL.get(color).copied().unwrap_or_default();
+        let color = ServerColor::ALL.get(color as usize).copied().unwrap_or_default();
         let mut q = self.db.prepare_cached("SELECT id, name FROM groups WHERE server = ?1 ORDER BY id")?;
         let groups = q
             .query_map([server], |r| {
