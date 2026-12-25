@@ -1,129 +1,235 @@
+<div align="center">
+
 # Vozerio
 
-Chamadas de voz em grupo, sem cadastro. Você abre o app, escolhe um nome e já pode criar um
-servidor, montar grupos e conversar. Um servidor próprio, em Rust, faz a ponte entre as pessoas.
+**Group voice calls with no sign-up.**
 
-Esta primeira versão tem só áudio: não há vídeo, compartilhamento de tela nem mensagens de texto.
+Open the app, pick a name, create a server, make some groups and start talking.
+A small Rust server of your own sits in the middle.
 
-## Baixar
+[![CI](https://github.com/gsmatheus/vozerio/actions/workflows/ci.yml/badge.svg)](https://github.com/gsmatheus/vozerio/actions/workflows/ci.yml)
+[![Release](https://github.com/gsmatheus/vozerio/actions/workflows/release.yml/badge.svg)](https://github.com/gsmatheus/vozerio/actions/workflows/release.yml)
 
-Cada versão tem os programas prontos para Linux e Windows na página de
-[releases](https://github.com/gsmatheus/vozerio/releases). Descompacte e abra `vozerio`. O Windows
-pode avisar que não conhece o programa, porque ele ainda não é assinado: clique em "Mais informações"
-e em "Executar assim mesmo".
+[Download](#download) · [Features](#features) · [Run from source](#run-from-source) · [Host a server](#host-your-own-server)
 
-## Quando o app não abre
+<img src="docs/screenshots/wide.png" width="49%" alt="A call in a wide window, light theme"> <img src="docs/screenshots/wide-dark.png" width="49%" alt="A call in a wide window, dark theme">
 
-Cada abertura grava um registro, e o da vez anterior fica ao lado como `vozerio-anterior.log`:
+</div>
 
-- Windows: `%APPDATA%\vozerio\logs\vozerio.log` (cole o caminho no Explorer)
-- Linux: `~/.config/vozerio/logs/vozerio.log`
+Vozerio does voice and nothing else: no video, no screen sharing and no text chat.
+The interface is currently in Brazilian Portuguese.
 
-No Windows, um erro que impede a abertura também aparece numa caixa na tela. Se o arquivo nem for
-criado, o programa não chegou a rodar: confira o antivírus, o SmartScreen e o Visualizador de Eventos.
+## Features
 
-Se o OpenGL não abrir no Windows (máquina virtual, acesso remoto), o app reabre sozinho com DirectX,
-com os cantos retos. Para forçar esse caminho, defina `VOZERIO_DIRECTX=1`.
+- **No account.** Your computer creates a unique ID on first launch. There is no e-mail, phone number or password.
+- **Servers and groups.** Create a server, invite friends with a short code and split them into voice groups.
+- **See who is talking.** Everyone gets a shape drawn from their ID, the same on every computer.
+  Filled means the microphone is open, ripples mean they are speaking, and an outline means muted.
+- **One key to mute.** Press `M` during a call.
+- **Mini window.** Shrink the call to a small floating bar that asks to stay on top of other windows.
+- **Sound settings.** Choose microphone and output, listen to your own voice and drag the noise threshold.
+- **Light and dark themes**, with a layout that adapts from a narrow strip to a wide window.
+- **Reconnects by itself** when the server restarts or the network drops.
 
-## Rodar pelo código
+## Screenshots
 
-Precisa de Rust 1.95 ou mais novo, `cmake` e um compilador C. No Ubuntu/Zorin/Debian:
+### First launch and home
+
+<table>
+  <tr>
+    <td width="33%"><img src="docs/screenshots/welcome.png" alt="Welcome screen asking for your name"></td>
+    <td width="33%"><img src="docs/screenshots/home.png" alt="Home screen listing servers and groups"></td>
+    <td width="33%"><img src="docs/screenshots/home-in-call.png" alt="Home screen while in a call"></td>
+  </tr>
+  <tr>
+    <td align="center">Pick a name</td>
+    <td align="center">Your servers and groups</td>
+    <td align="center">Browse without leaving the call</td>
+  </tr>
+</table>
+
+### In a call
+
+<table>
+  <tr>
+    <td width="33%"><img src="docs/screenshots/call.png" alt="Call screen, light theme"></td>
+    <td width="33%"><img src="docs/screenshots/call-dark.png" alt="Call screen, dark theme"></td>
+    <td width="33%"><img src="docs/screenshots/crowd.png" alt="Call screen with many people"></td>
+  </tr>
+  <tr>
+    <td align="center">Light</td>
+    <td align="center">Dark</td>
+    <td align="center">A full room</td>
+  </tr>
+</table>
+
+### Server and settings
+
+<table>
+  <tr>
+    <td width="33%"><img src="docs/screenshots/server.png" alt="Server screen with invite code and members"></td>
+    <td width="33%"><img src="docs/screenshots/settings.png" alt="Settings screen, light theme"></td>
+    <td width="33%"><img src="docs/screenshots/settings-dark.png" alt="Settings screen, dark theme"></td>
+  </tr>
+  <tr>
+    <td align="center">Invite and members</td>
+    <td align="center">Sound settings</td>
+    <td align="center">Sound settings, dark</td>
+  </tr>
+</table>
+
+### Mini window
+
+<p align="center">
+  <img src="docs/screenshots/mini.png" width="360" alt="Mini window, light theme">
+  <img src="docs/screenshots/mini-dark.png" width="360" alt="Mini window, dark theme">
+</p>
+
+### Narrow window
+
+<p align="center">
+  <img src="docs/screenshots/narrow-home.png" width="220" alt="Home in a narrow window">
+  <img src="docs/screenshots/narrow-call.png" width="220" alt="Call in a narrow window">
+  <img src="docs/screenshots/narrow-settings.png" width="220" alt="Settings in a narrow window">
+</p>
+
+## Download
+
+Ready-to-run builds for Linux and Windows (x86_64) are on the
+[releases](https://github.com/gsmatheus/vozerio/releases) page. Extract the archive and open `vozerio`.
+
+Windows may warn that it does not know the program, because it is not signed yet:
+click **More info** and then **Run anyway**.
+
+To talk to someone, you both connect to the same server: type its address on the first screen.
+
+## When the app does not open
+
+Every launch writes a log, and the previous one is kept next to it as `vozerio-anterior.log`:
+
+| System | Log file |
+| --- | --- |
+| Windows | `%APPDATA%\vozerio\logs\vozerio.log` (paste the path into Explorer) |
+| Linux | `~/.config/vozerio/logs/vozerio.log` |
+
+On Windows, an error that stops the app from opening is also shown in a message box. If the file is
+not even created, the program never ran: check the antivirus, SmartScreen and the Event Viewer.
+
+If OpenGL does not start on Windows (virtual machines, remote desktop), the app reopens itself using
+DirectX, with square corners. Set `VOZERIO_DIRECTX=1` to force that path.
+
+## Run from source
+
+You need Rust 1.95 or newer, `cmake` and a C compiler. On Ubuntu, Zorin or Debian:
 
 ```bash
 sudo apt install build-essential cmake pkg-config libasound2-dev
 ```
 
-Servidor (porta UDP 4720, dados em `./data`):
+Server (UDP port 4720, data in `./data`):
 
 ```bash
 cargo run --release -p vozerio-server
 ```
 
-App, em outro terminal:
+App, in another terminal:
 
 ```bash
 cargo run --release -p vozerio
 ```
 
-Para conversar com alguém de fora, o servidor precisa estar em uma máquina com a porta
-**UDP 4720** aberta, e a pessoa digita o endereço dela na tela de entrada.
-
-Para abrir um segundo app no mesmo computador, com outro ID:
+To open a second app on the same computer, with another ID:
 
 ```bash
 VOZERIO_HOME=/tmp/vozerio-2 cargo run --release -p vozerio
 ```
 
-## Servidor no EasyPanel
+## Host your own server
 
-A imagem `ghcr.io/gsmatheus/vozerio-server` já traz tudo, inclusive o banco (SQLite).
+To talk to people outside your network, the server needs a machine with **UDP port 4720** open.
 
-1. Crie um serviço do tipo **App** e, em **Source > Docker Image**, use
+The `ghcr.io/gsmatheus/vozerio-server` image has everything in it, including the SQLite database.
+
+<details>
+<summary><b>Deploying on EasyPanel</b></summary>
+
+1. Create an **App** service and, under **Source > Docker Image**, use
    `ghcr.io/gsmatheus/vozerio-server:latest`.
-2. Em **Storage**, adicione um **Volume** montado em `/data`. Lá ficam o banco e o certificado; sem o
-   volume, cada atualização apaga os servidores e os apps passam a recusar a conexão.
-3. Em **Advanced > Ports**, publique a porta **4720** para o destino **4720**, protocolo **UDP**, e
-   libere a mesma porta no firewall da máquina. Não use a aba Domains, que é só para sites.
-4. Clique em **Deploy**. No app, digite o IP da máquina ou um domínio que aponte para ele. Na
-   Cloudflare, deixe o registro como "Somente DNS".
-5. Para atualizar sozinho a cada versão, copie a **Deployment Trigger** da aba **Deployments** e
-   guarde como segredo `EASYPANEL_DEPLOY_URL` em **Settings > Secrets and variables > Actions** no
-   GitHub.
+2. Under **Storage**, add a **Volume** mounted at `/data`. It holds the database and the certificate;
+   without it, every update erases the servers and the apps start refusing the connection.
+3. Under **Advanced > Ports**, publish port **4720** to target **4720**, protocol **UDP**, and open the
+   same port in the machine's firewall. Do not use the Domains tab, which is for websites only.
+4. Click **Deploy**. In the app, type the machine's IP or a domain pointing to it. On Cloudflare, set
+   the record to "DNS only".
+5. To update automatically on each release, copy the **Deployment Trigger** from the **Deployments**
+   tab and save it as the `EASYPANEL_DEPLOY_URL` secret under
+   **Settings > Secrets and variables > Actions** on GitHub.
 
-Rode uma única cópia do serviço: o banco e as chamadas ficam dentro dela.
+Run a single copy of the service: the database and the calls live inside it.
 
-## Lançar uma versão
+</details>
 
-Commits na `main` só rodam os testes. Para lançar, com tudo já commitado:
+App and server must be on the same version. When updating, restart the server: old data is converted
+automatically.
 
-```bash
-./release.sh 0.0.2
+## How it works
+
+```mermaid
+flowchart LR
+    A[App] -- "control + voice (QUIC / UDP 4720)" --> S[(Server + SQLite)]
+    B[App] <--> S
+    C[App] <--> S
 ```
 
-O comando muda a versão, cria a tag `v0.0.2` e envia. O GitHub então testa, gera os programas de Linux
-e Windows, publica a imagem do servidor, cria a release e avisa o EasyPanel.
-
-## Como funciona
-
-| Parte | Pasta | O que faz |
+| Part | Folder | What it does |
 | --- | --- | --- |
-| Protocolo | `crates/protocol` | Mensagens trocadas entre app e servidor |
-| Servidor | `crates/server` | Confere o ID, guarda servidores e grupos (SQLite) e repassa a voz |
-| Núcleo do app | `crates/client-core` | Identidade, conexão, microfone, codec e reprodução |
-| App | `crates/app` | Telas (egui) |
+| Protocol | `crates/protocol` | Messages exchanged between app and server |
+| Server | `crates/server` | Checks the ID, stores servers and groups (SQLite) and relays voice |
+| App core | `crates/client-core` | Identity, connection, microphone, codec and playback |
+| App | `crates/app` | Screens (egui) |
 
-- **ID único:** na primeira abertura o app cria um par de chaves Ed25519. A chave pública é o ID;
-  a privada fica em `~/.config/vozerio/identity.key` (Linux) e nunca sai do computador. Quem perde
-  esse arquivo perde o ID, então guarde uma cópia. Quem copia o arquivo consegue se passar por você.
-- **Voz:** Opus a 32 kbps em datagramas QUIC. O servidor copia cada quadro para o resto do grupo,
-  sem decodificar.
-- **Segurança:** a conexão com o servidor é criptografada (TLS 1.3), mas não é de ponta a ponta:
-  quem administra o servidor consegue acessar a voz. O app memoriza o certificado na primeira
-  conexão e recusa se ele mudar.
+- **Unique ID:** on first launch the app creates an Ed25519 key pair. The public key is your ID; the
+  private key stays in `~/.config/vozerio/identity.key` (Linux) or
+  `%APPDATA%\vozerio\identity.key` (Windows) and never leaves the computer. Lose the file and you lose
+  the ID, so keep a copy. Anyone who copies it can pose as you.
+- **Voice:** Opus at 32 kbps over QUIC datagrams. The server copies each frame to the rest of the
+  group without decoding it.
+- **Security:** the connection to the server is encrypted (TLS 1.3) but not end-to-end: whoever runs
+  the server can access the voice. The app remembers the certificate on first connection and refuses
+  it if it changes.
 
-- **Sua marca:** cada pessoa tem uma forma desenhada a partir do ID, sempre a mesma em qualquer
-  computador. Cheia é microfone aberto, com ondas é quem está falando, só o contorno é microfone
-  fechado.
-- **Som:** os ajustes, no alto da tela Início, deixam escolher microfone e saída, ouvir a própria voz
-  e arrastar a linha de corte do ruído. Na chamada, a tecla M fecha e abre o microfone.
+## Known limits
 
-App e servidor precisam ser da mesma versão. Ao atualizar, reinicie o servidor: os dados antigos são
-convertidos sozinhos.
+- No echo cancellation: use headphones.
+- Networks that block UDP cannot connect.
+- The interface is only in Portuguese.
+- The mini window cannot stay on top on Wayland.
+- There is no macOS build.
 
-## Limites atuais
-
-- Não há cancelamento de eco: use fone de ouvido.
-- Redes que bloqueiam UDP não conseguem conectar.
-
-## Testes
+## Development
 
 ```bash
 cargo test --workspace
 ```
 
-Para ver uma tela com dados de exemplo, sem servidor, use o modo `demo`. Os números de 1 a 12 são as
-telas do Figma, `100 + N` é uma chamada com mais N pessoas e `200` é o Início cheio:
+```bash
+cargo clippy --workspace --all-targets --features vozerio/demo -- -D warnings
+```
+
+To open a screen with sample data and no server, use `demo` mode. Numbers 1 to 12 are the design
+screens, `100 + N` is a call with N more people and `200` is a full home screen:
 
 ```bash
 VOZERIO_DEMO=4 cargo run -p vozerio --features demo
 ```
+
+### Releasing a version
+
+Commits on `main` only run the tests. To release, with everything committed:
+
+```bash
+./release.sh 0.0.3
+```
+
+It bumps the version, creates the `v0.0.3` tag and pushes it. GitHub then runs the tests, builds the
+Linux and Windows programs, publishes the server image, creates the release and notifies EasyPanel.
