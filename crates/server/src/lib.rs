@@ -1,5 +1,5 @@
-//! Servidor do Vozerio: autentica pessoas, guarda servidores e grupos e repassa a voz.
-//! A voz não é mixada nem decodificada aqui: cada quadro é copiado para o resto do grupo.
+//! Vozerio server: authenticates people, stores servers and groups and relays voice.
+//! Voice is neither mixed nor decoded here: each frame is copied to the rest of the group.
 
 mod calls;
 mod limits;
@@ -25,17 +25,16 @@ use tokio::sync::{Semaphore, mpsc, watch};
 use tracing::{debug, info, warn};
 use vozerio_protocol::*;
 
-const MAX_GROUP_PARTICIPANTS: usize = 25;
 const MAX_CONNECTIONS: usize = 2000;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// O normal são 50 quadros por segundo; a folga cobre rajadas da rede.
+/// The norm is 50 frames per second; the slack covers network bursts.
 const VOICE_FRAMES_PER_SEC: f64 = 75.0;
 const COMMANDS_PER_SEC: f64 = 10.0;
-/// De quanto em quanto tempo o servidor confere quem está falando.
+/// How often the server checks who is speaking.
 const SPEAKING_CHECK: Duration = Duration::from_millis(150);
-/// Quem ficou este tempo sem mandar voz parou de falar.
+/// Anyone who sent no voice for this long has stopped speaking.
 const SPEAKING_FOR: Duration = Duration::from_millis(400);
-/// Mensagens de chave esperando para sair; uma conexão que acumula tantas não está lendo.
+/// Key messages waiting to leave; a connection that piles up this many is not reading.
 const MAX_PENDING_EVENTS: usize = 256;
 
 pub struct Config {
@@ -50,13 +49,13 @@ pub struct Server {
 }
 
 impl Server {
-    /// Precisa ser chamado dentro de um runtime tokio.
+    /// Must be called inside a tokio runtime.
     pub fn bind(config: Config) -> Result<Self> {
         std::fs::create_dir_all(&config.data_dir)
-            .with_context(|| format!("criando {}", config.data_dir.display()))?;
+            .with_context(|| format!("creating {}", config.data_dir.display()))?;
         let store = Store::open(&config.data_dir.join("vozerio.db"))?;
         let endpoint = Endpoint::server(tls_config(&config.data_dir)?, config.bind)
-            .with_context(|| format!("abrindo a porta UDP {}", config.bind))?;
+            .with_context(|| format!("opening UDP port {}", config.bind))?;
         Ok(Self { endpoint, hub: Arc::new(Hub::new(store, Arc::new(Gate::new(config.limits)))) })
     }
 
@@ -64,14 +63,14 @@ impl Server {
         Ok(self.endpoint.local_addr()?)
     }
 
-    /// Atende conexões até `stop` terminar; então avisa os apps e encerra.
+    /// Serves connections until `stop` finishes; then tells the apps and shuts down.
     pub async fn run(self, stop: impl Future<Output = ()>) {
         tokio::select! {
             _ = self.accept_loop() => {}
             _ = self.speaking_loop() => {}
             _ = stop => {}
         }
-        self.endpoint.close(VarInt::from_u32(0), b"servidor encerrado");
+        self.endpoint.close(VarInt::from_u32(0), b"server shut down");
         let _ = tokio::time::timeout(Duration::from_secs(3), self.endpoint.wait_idle()).await;
     }
 
@@ -81,16 +80,16 @@ impl Server {
             tick.tick().await;
             self.hub.publish_speaking();
             if let Err(e) = self.hub.drop_stalled() {
-                warn!("ao encerrar uma troca de chaves parada: {e:#}");
+                warn!("ending a stalled key exchange: {e:#}");
             }
         }
     }
 
     async fn accept_loop(&self) {
-        // Vagas reservadas antes do handshake, para os que estão chegando também contarem.
+        // Slots are taken before the handshake, so those still arriving count too.
         let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         while let Some(incoming) = self.endpoint.accept().await {
-            // Antes de contar contra um endereço, confirma que ele é mesmo de quem está chamando.
+            // Before counting against an address, confirm it really belongs to the caller.
             if !incoming.remote_address_validated() {
                 let _ = incoming.retry();
                 continue;
@@ -101,7 +100,7 @@ impl Server {
                 continue;
             };
             let Some(permit) = self.hub.gate.enter(addr.ip()) else {
-                debug!(%addr, "recusada: limite do endereço");
+                debug!(%addr, "refused: address limit");
                 incoming.refuse();
                 continue;
             };
@@ -111,19 +110,19 @@ impl Server {
                 match incoming.await {
                     Ok(conn) => {
                         if let Err(e) = serve(hub, conn, addr.ip()).await {
-                            debug!(%addr, "conexão terminou: {e:#}");
+                            debug!(%addr, "connection ended: {e:#}");
                         }
                     }
-                    Err(e) => debug!(%addr, "falha no handshake: {e}"),
+                    Err(e) => debug!(%addr, "handshake failed: {e}"),
                 }
             });
         }
     }
 }
 
-// `ring` compila sem dependências extras em todos os sistemas; o aviso é só sobre pós-quântico.
+// `ring` builds without extra dependencies on every system; the warning is only about post-quantum.
 #[allow(deprecated)]
-/// O certificado é próprio e fica gravado: o app memoriza a impressão digital na primeira conexão.
+/// The certificate is self-made and kept: the app remembers its fingerprint on the first connection.
 fn tls_config(dir: &Path) -> Result<quinn::ServerConfig> {
     let (cert_path, key_path) = (dir.join("cert.der"), dir.join("key.der"));
     let (cert, key) = match (cert_path.exists(), key_path.exists()) {
@@ -135,7 +134,7 @@ fn tls_config(dir: &Path) -> Result<quinn::ServerConfig> {
             std::fs::write(&cert_path, &cert)?;
             (cert, key)
         }
-        _ => bail!("cert.der e key.der precisam existir juntos em {}", dir.display()),
+        _ => bail!("cert.der and key.der must exist together in {}", dir.display()),
     };
     let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -150,7 +149,7 @@ fn tls_config(dir: &Path) -> Result<quinn::ServerConfig> {
         .max_concurrent_bidi_streams(1u8.into())
         .max_concurrent_uni_streams(0u8.into())
         .max_idle_timeout(Some(Duration::from_secs(15).try_into()?))
-        // Voz atrasada não serve: fila curta, e o quinn descarta o mais antigo.
+        // Late voice is useless: a short queue, and quinn drops the oldest.
         .datagram_send_buffer_size(32 * 1024);
     config.transport_config(Arc::new(transport));
     Ok(config)
@@ -171,10 +170,10 @@ struct Session {
     ip: IpAddr,
     name: String,
     conn: Connection,
-    /// Só o estado mais recente interessa; um app lento não acumula fila.
+    /// Only the latest state matters; a slow app builds up no queue.
     state: watch::Sender<Snapshot>,
     speaking: watch::Sender<Vec<SpeakerId>>,
-    /// Mensagens de chave: todas, na ordem.
+    /// Key messages: all of them, in order.
     events: mpsc::Sender<ServerMsg>,
     group: Option<GroupId>,
     muted: bool,
@@ -184,11 +183,11 @@ struct Inner {
     store: Store,
     sessions: BTreeMap<SpeakerId, Session>,
     next_speaker: SpeakerId,
-    /// As conversas em andamento.
+    /// Ongoing conversations.
     calls: HashMap<GroupId, Call>,
 }
 
-/// O que `send_loop` acompanha para uma conexão.
+/// What `send_loop` watches for one connection.
 struct Updates {
     state: watch::Receiver<Snapshot>,
     speaking: watch::Receiver<Vec<SpeakerId>>,
@@ -202,8 +201,8 @@ struct Route {
 
 struct Hub {
     inner: Mutex<Inner>,
-    /// Para cada pessoa que pode falar, as conexões que a escutam. Fica fora do `Mutex`
-    /// para que a voz nunca espere pelo banco de dados.
+    /// For each person who may speak, the connections listening. Kept outside the `Mutex`
+    /// so voice never waits for the database.
     routes: RwLock<HashMap<SpeakerId, Route>>,
     gate: Arc<Gate>,
 }
@@ -217,20 +216,20 @@ impl Hub {
         }
     }
 
-    /// `ip` é o da chegada: a conexão pode mudar de endereço depois, e os limites não mudam com ela.
+    /// `ip` is the one at arrival: the connection may change address later, and limits do not follow it.
     fn connect(&self, user: UserId, name: String, conn: Connection, ip: IpAddr) -> Result<(SpeakerId, Updates)> {
         let mut inner = self.inner.lock().unwrap();
-        // IDs são de graça de criar; o total e o ritmo por endereço são limitados.
+        // IDs cost nothing to create; the total and the rate per address are limited.
         if !inner.store.user_exists(&user)? {
             if inner.store.user_count()? >= self.gate.limits.users {
-                bail!("Este servidor não aceita mais pessoas novas.");
+                return Err(Refusal::NoNewPeople.into());
             }
             if !self.gate.new_user(ip) {
-                bail!("Muitos IDs novos vindos da sua rede. Tente mais tarde.");
+                return Err(Refusal::TooManyNewIds.into());
             }
         }
         inner.store.upsert_user(&user, &name)?;
-        // O mesmo ID em outra janela ou computador: vale a conexão mais nova.
+        // The same ID in another window or computer: the newest connection wins.
         let old: Vec<_> = inner.sessions.iter().filter(|(_, s)| s.user == user).map(|(id, _)| *id).collect();
         for id in old {
             if let Some(s) = inner.sessions.remove(&id) {
@@ -254,11 +253,11 @@ impl Hub {
 
     fn disconnect(&self, speaker: SpeakerId) -> Result<()> {
         let mut inner = self.inner.lock().unwrap();
-        // Já removida quando outra conexão da mesma pessoa assumiu.
+        // Already removed when the same person's other connection took over.
         let Some(session) = inner.sessions.remove(&speaker) else { return Ok(()) };
-        // Mesmo sem o banco, a chamada e as rotas de voz precisam ser refeitas.
+        // Even without the database, the call and voice routes must be rebuilt.
         let servers = inner.store.servers_of(&session.user).unwrap_or_else(|e| {
-            warn!("ao desconectar: {e:#}");
+            warn!("while disconnecting: {e:#}");
             Vec::new()
         });
         self.publish(&mut inner, &servers, &[])
@@ -267,13 +266,13 @@ impl Hub {
     fn handle(&self, speaker: SpeakerId, msg: ClientMsg) -> Result<()> {
         let mut inner = self.inner.lock().unwrap();
         let inner = &mut *inner;
-        let session = inner.sessions.get_mut(&speaker).context("sessão encerrada")?;
+        let session = inner.sessions.get_mut(&speaker).context("session closed")?;
         let user = session.user;
-        // Quem precisa receber o estado novo: membros destes servidores e estas pessoas.
+        // Who needs the new state: members of these servers and these people.
         let mut servers = Vec::new();
         let mut users = vec![user];
         match msg {
-            ClientMsg::Hello { .. } => bail!("Você já entrou."),
+            ClientMsg::Hello { .. } => return Err(Refusal::UnexpectedMessage.into()),
             ClientMsg::SetName(name) => {
                 let name = clean_name(&name)?;
                 inner.store.upsert_user(&user, &name)?;
@@ -283,20 +282,26 @@ impl Hub {
             ClientMsg::CreateServer { name, color } => {
                 let name = clean_name(&name)?;
                 if inner.store.server_count()? >= self.gate.limits.servers {
-                    bail!("Este servidor não aceita mais servidores novos.");
+                    return Err(Refusal::NoNewServers.into());
                 }
                 if !self.gate.new_server(session.ip) {
-                    bail!("Muitos servidores criados a partir da sua rede. Tente mais tarde.");
+                    return Err(Refusal::TooManyNewServers.into());
                 }
                 servers.push(inner.store.create_server(&user, &name, color)?);
             }
             ClientMsg::JoinServer { invite } => servers.push(inner.store.join_server(&user, &invite)?),
-            // Sem ter saído de nada, ninguém precisa de um estado novo.
+            // Having left nothing, nobody needs a new state.
             ClientMsg::LeaveServer(id) => servers.extend(inner.store.leave_server(&user, id)?.then_some(id)),
             ClientMsg::DeleteServer(id) => {
                 let members = inner.store.members_of(id)?;
                 inner.store.delete_server(&user, id)?;
                 users.extend(members);
+            }
+            // The loop below takes the removed person out of any call, which changes its keys.
+            ClientMsg::RemoveMember { server, user: target } => {
+                inner.store.remove_member(&user, server, &target)?;
+                users.push(target);
+                servers.push(server);
             }
             ClientMsg::CreateGroup { server, name } => {
                 inner.store.create_group(&user, server, &clean_name(&name)?)?;
@@ -310,14 +315,12 @@ impl Hub {
                 }
                 let count = inner.sessions.values().filter(|s| s.group == Some(id)).count();
                 let allowed = match inner.store.group_for_member(&user, id) {
-                    Err(e) => Err(e.to_string()),
-                    Ok(_) if count >= MAX_GROUP_PARTICIPANTS => {
-                        Err(format!("Este grupo está cheio ({MAX_GROUP_PARTICIPANTS} pessoas)."))
-                    }
-                    Ok(_) if join.len() > MAX_JOIN_BYTES => Err("Pedido de entrada inválido.".into()),
+                    Err(e) => Err(public(e)),
+                    Ok(_) if count >= MAX_GROUP_PARTICIPANTS => Err(Refusal::GroupFull),
+                    Ok(_) if join.len() > MAX_JOIN_BYTES => Err(Refusal::InvalidJoinRequest),
                     Ok(server) => Ok(server),
                 };
-                let session = inner.sessions.get_mut(&speaker).context("sessão encerrada")?;
+                let session = inner.sessions.get_mut(&speaker).context("session closed")?;
                 let server = match allowed {
                     Ok(server) => server,
                     Err(reason) => {
@@ -339,8 +342,7 @@ impl Hub {
                 for id in rejected {
                     let Some(s) = inner.sessions.get_mut(&id) else { continue };
                     s.group = None;
-                    let reason = "Seu convite deste servidor está desatualizado. Peça o convite completo de novo.";
-                    out.push((id, ServerMsg::CallRefused { group, reason: reason.into() }));
+                    out.push((id, ServerMsg::CallRefused { group, reason: Refusal::OutdatedInvite }));
                     users.push(s.user);
                     servers.push(inner.store.group_for_member(&s.user, group)?);
                 }
@@ -358,7 +360,7 @@ impl Hub {
                 }
             }
         }
-        // Grupo apagado ou servidor deixado: tira a pessoa da chamada.
+        // Group deleted, server left or person removed: take them out of the call.
         for s in inner.sessions.values_mut() {
             if let Some(group) = s.group
                 && inner.store.group_for_member(&s.user, group).is_err()
@@ -369,7 +371,7 @@ impl Hub {
         self.publish(inner, &servers, &users)
     }
 
-    /// Tira da chamada quem deixou uma troca de chaves sem resposta, para não travar os demais.
+    /// Takes out of the call whoever left a key exchange unanswered, so the others are not stuck.
     fn drop_stalled(&self) -> Result<()> {
         let mut inner = self.inner.lock().unwrap();
         let inner = &mut *inner;
@@ -384,7 +386,7 @@ impl Hub {
             let Some(s) = inner.sessions.get_mut(&speaker) else { continue };
             s.group = None;
             let user = s.user;
-            let reason = "Você saiu da chamada: o app não respondeu à troca de chaves.".into();
+            let reason = Refusal::KeyExchangeTimeout;
             users.push(user);
             servers.push(inner.store.group_for_member(&user, group)?);
             deliver(&inner.sessions, vec![(speaker, ServerMsg::CallRefused { group, reason })]);
@@ -392,7 +394,7 @@ impl Hub {
         self.publish(inner, &servers, &users)
     }
 
-    /// Refaz as rotas de voz e envia o estado novo a quem foi afetado.
+    /// Rebuilds voice routes and sends the new state to those affected.
     fn publish(&self, inner: &mut Inner, servers: &[ServerId], users: &[UserId]) -> Result<()> {
         *self.routes.write().unwrap() = build_routes(&inner.sessions);
         let sessions = &inner.sessions;
@@ -414,7 +416,7 @@ impl Hub {
         Ok(())
     }
 
-    /// Avisa cada pessoa quando muda quem está falando nos grupos dos servidores dela.
+    /// Tells each person when who is speaking changes in the groups of their servers.
     fn publish_speaking(&self) {
         let speaking: HashSet<SpeakerId> = {
             let routes = self.routes.read().unwrap();
@@ -422,7 +424,7 @@ impl Hub {
             routes.iter().filter(|(_, r)| is_speaking(r)).map(|(id, _)| *id).collect()
         };
         for session in self.inner.lock().unwrap().sessions.values() {
-            // O último estado enviado já diz quais grupos a pessoa pode ver.
+            // The last state sent already says which groups the person may see.
             let visible: Vec<SpeakerId> = if speaking.is_empty() {
                 Vec::new()
             } else {
@@ -441,26 +443,26 @@ impl Hub {
     fn relay(&self, speaker: SpeakerId, packet: &[u8]) {
         let routes = self.routes.read().unwrap();
         let Some(route) = routes.get(&speaker) else { return };
-        // A marca de fim de fala vai aberta; o resto é cifrado e o servidor não lê.
+        // The end-of-speech flag travels in the clear; the rest is encrypted and the server cannot read it.
         *route.last_voice.lock().unwrap() = (packet[0] & VOICE_END == 0).then(Instant::now);
         let mut out = Vec::with_capacity(4 + packet.len());
         out.extend_from_slice(&speaker.to_be_bytes());
         out.extend_from_slice(packet);
         let out = bytes::Bytes::from(out);
         for listener in &route.listeners {
-            // Voz é descartável: uma falha aqui afeta só este quadro.
+            // Voice is disposable: a failure here affects only this frame.
             let _ = listener.send_datagram(out.clone());
         }
     }
 }
 
-/// Entrega as mensagens de chave. Quem não as está lendo perde a conexão.
+/// Delivers key messages. Whoever is not reading them loses the connection.
 fn deliver(sessions: &BTreeMap<SpeakerId, Session>, out: Outbox) {
     for (speaker, msg) in out {
         if let Some(s) = sessions.get(&speaker)
             && s.events.try_send(msg).is_err()
         {
-            s.conn.close(VarInt::from_u32(0), b"fila cheia");
+            s.conn.close(VarInt::from_u32(0), b"queue full");
         }
     }
 }
@@ -509,45 +511,53 @@ fn snapshot(inner: &Inner, viewer: &Session) -> Result<Snapshot> {
     Ok(Snapshot { servers, current_group: viewer.group })
 }
 
-fn verify_hello(conn: &Connection, msg: ClientMsg) -> Result<(UserId, String)> {
+/// The error is the reply that turns the login down.
+fn verify_hello(conn: &Connection, msg: ClientMsg) -> Result<(UserId, String), ServerMsg> {
+    let refused = |reason| Err(ServerMsg::Refused(reason));
     let ClientMsg::Hello { version, user, signature, name } = msg else {
-        bail!("Era esperada a mensagem de entrada.");
+        return refused(Refusal::UnexpectedMessage);
     };
     if version != PROTOCOL_VERSION {
-        bail!("Versão incompatível (app {version}, servidor {PROTOCOL_VERSION}). Atualize o app.");
+        return Err(ServerMsg::Rejected(format!(
+            "Incompatible version (app {version}, server {PROTOCOL_VERSION}). Update the app."
+        )));
     }
     let mut proof = [0; 32];
     if conn.export_keying_material(&mut proof, AUTH_LABEL, &user).is_err() {
-        bail!("Falha ao validar a sessão.");
+        return refused(Refusal::InvalidSession);
     }
     let valid = VerifyingKey::from_bytes(&user)
         .ok()
         .zip(Signature::from_slice(&signature).ok())
         .is_some_and(|(key, sig)| key.verify_strict(&proof, &sig).is_ok());
     if !valid {
-        bail!("Não foi possível confirmar o seu ID.");
+        return refused(Refusal::UnconfirmedId);
     }
-    Ok((user, clean_name(&name)?))
+    match clean_name(&name) {
+        Ok(name) => Ok((user, name)),
+        Err(reason) => refused(reason),
+    }
 }
 
 async fn serve(hub: Arc<Hub>, conn: Connection, ip: IpAddr) -> Result<()> {
     let (mut send, mut recv) = tokio::time::timeout(HANDSHAKE_TIMEOUT, conn.accept_bi()).await??;
-    // Sem se identificar, ninguém faz o servidor reservar mais que isto.
+    // Without identifying themselves, nobody makes the server reserve more than this.
     let hello = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_msg(&mut recv, MAX_HELLO_MSG)).await??;
     let accepted = verify_hello(&conn, hello).and_then(|(user, name)| {
-        Ok((user, hub.connect(user, name, conn.clone(), ip).map_err(public)?))
+        let connected = hub.connect(user, name, conn.clone(), ip);
+        Ok((user, connected.map_err(|e| ServerMsg::Refused(public(e)))?))
     });
     let (user, (speaker, updates)) = match accepted {
         Ok(ok) => ok,
-        Err(e) => {
-            write_msg(&mut send, &ServerMsg::Rejected(e.to_string())).await?;
+        Err(reply) => {
+            write_msg(&mut send, &reply).await?;
             send.finish()?;
-            // Espera a mensagem chegar antes de derrubar a conexão.
+            // Waits for the message to arrive before dropping the connection.
             let _ = tokio::time::timeout(Duration::from_secs(3), send.stopped()).await;
             return Ok(());
         }
     };
-    info!(speaker, user = short_id(&user), "entrou");
+    info!(speaker, user = short_id(&user), "joined");
 
     let (errors_tx, errors_rx) = mpsc::channel(16);
     let result = tokio::select! {
@@ -556,28 +566,26 @@ async fn serve(hub: Arc<Hub>, conn: Connection, ip: IpAddr) -> Result<()> {
         r = voice_loop(&hub, speaker, &conn) => r,
     };
     if let Err(e) = hub.disconnect(speaker) {
-        warn!("ao desconectar: {e:#}");
+        warn!("while disconnecting: {e:#}");
     }
     conn.close(VarInt::from_u32(0), b"");
-    info!(speaker, "saiu");
+    info!(speaker, "left");
     result
 }
 
-/// O que a pessoa pode ler de um erro: detalhes do banco ficam só no registro.
-fn public(e: anyhow::Error) -> anyhow::Error {
-    if e.is::<rusqlite::Error>() {
-        warn!("banco de dados: {e:#}");
-        anyhow::anyhow!("Erro interno do servidor.")
-    } else {
-        e
-    }
+/// What the person is told about an error: unexpected details stay in the log.
+fn public(e: anyhow::Error) -> Refusal {
+    e.downcast_ref::<Refusal>().copied().unwrap_or_else(|| {
+        warn!("request failed: {e:#}");
+        Refusal::Internal
+    })
 }
 
 async fn send_loop(
     mut send: quinn::SendStream,
     speaker: SpeakerId,
     updates: Updates,
-    mut errors: mpsc::Receiver<String>,
+    mut errors: mpsc::Receiver<Refusal>,
 ) -> Result<()> {
     let Updates { mut state, mut speaking, mut events } = updates;
     write_msg(&mut send, &ServerMsg::Welcome { speaker }).await?;
@@ -603,17 +611,17 @@ async fn command_loop(
     hub: &Hub,
     speaker: SpeakerId,
     mut recv: quinn::RecvStream,
-    errors: mpsc::Sender<String>,
+    errors: mpsc::Sender<Refusal>,
 ) -> Result<()> {
     let mut limit = RateLimit::new(COMMANDS_PER_SEC, COMMANDS_PER_SEC);
     loop {
         let msg: ClientMsg = read_msg(&mut recv, MAX_CLIENT_MSG).await?;
-        // Freia em vez de descartar, para nenhum pedido sumir.
+        // Brakes instead of dropping, so no request is lost.
         while !limit.allow() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         if let Err(e) = hub.handle(speaker, msg) {
-            let _ = errors.try_send(public(e).to_string());
+            let _ = errors.try_send(public(e));
         }
     }
 }

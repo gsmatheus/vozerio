@@ -1,4 +1,4 @@
-//! O que os testes de rede compartilham.
+//! What the network tests share.
 
 #![allow(dead_code)]
 
@@ -29,10 +29,10 @@ impl Drop for Dir {
     }
 }
 
-/// Um servidor de verdade em uma porta livre.
+/// A real server on a free port.
 pub fn server(dir: &Dir, limits: Limits) -> String {
     let bind = SocketAddr::from(([127, 0, 0, 1], 0));
-    let config = vozerio_server::Config { bind, data_dir: dir.0.join("servidor"), limits };
+    let config = vozerio_server::Config { bind, data_dir: dir.0.join("server"), limits };
     let server = vozerio_server::Server::bind(config).unwrap();
     let addr = server.local_addr().unwrap().to_string();
     tokio::spawn(server.run(std::future::pending()));
@@ -55,7 +55,7 @@ pub fn enter(group: GroupId) -> ClientMsg {
     ClientMsg::EnterGroup { group, attempt: 1, join: Vec::new() }
 }
 
-/// Lê até chegar a mensagem que interessa.
+/// Reads until the message of interest arrives.
 pub async fn next<T>(link: &mut Link, pick: impl Fn(ServerMsg) -> Option<T>) -> T {
     timeout(Duration::from_secs(5), async {
         loop {
@@ -65,7 +65,7 @@ pub async fn next<T>(link: &mut Link, pick: impl Fn(ServerMsg) -> Option<T>) -> 
         }
     })
     .await
-    .expect("a mensagem esperada não chegou")
+    .expect("the expected message did not arrive")
 }
 
 pub async fn state_where(link: &mut Link, ok: impl Fn(&Snapshot) -> bool) -> Snapshot {
@@ -76,7 +76,7 @@ pub async fn state_where(link: &mut Link, ok: impl Fn(&Snapshot) -> bool) -> Sna
     .await
 }
 
-pub async fn refusal(link: &mut Link) -> String {
+pub async fn refusal(link: &mut Link) -> Refusal {
     next(link, |m| match m {
         ServerMsg::CallRefused { reason, .. } => Some(reason),
         _ => None,
@@ -84,7 +84,7 @@ pub async fn refusal(link: &mut Link) -> String {
     .await
 }
 
-/// Um app como o que a pessoa usa, sem abrir microfone nem caixa de som.
+/// An app like the one people use, without opening a microphone or speakers.
 pub fn app(dir: &Dir, addr: &str, n: u8, name: &str) -> Client {
     let home = dir.0.join(name);
     std::fs::create_dir_all(&home).unwrap();
@@ -105,5 +105,5 @@ pub async fn wait(client: &Client, what: &str, ok: impl Fn(&View) -> bool) -> Vi
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("não aconteceu: {what}\n{:#?}", client.view()))
+    .unwrap_or_else(|_| panic!("did not happen: {what}\n{:#?}", client.view()))
 }

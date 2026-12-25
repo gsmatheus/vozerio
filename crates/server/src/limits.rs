@@ -1,4 +1,4 @@
-//! Freios contra abuso, por endereço e no total.
+//! Brakes against abuse, per address and in total.
 
 use std::{
     collections::HashMap,
@@ -10,19 +10,19 @@ use std::{
 #[derive(Debug, Clone)]
 pub struct Limits {
     pub connections_per_ip: usize,
-    /// Tentativas seguidas de conexão de um mesmo endereço; depois, uma por segundo.
+    /// Connection attempts in a row from one address; after that, one per second.
     pub attempts_per_ip: u32,
     pub new_users_per_ip_hour: u32,
     pub new_servers_per_ip_hour: u32,
     pub users: i64,
     pub servers: i64,
-    /// Prazo para quem está na chamada responder a uma troca de chaves.
+    /// Time someone in the call has to answer a key change.
     pub commit_timeout: Duration,
 }
 
 impl Default for Limits {
-    /// Folgados de propósito: atrás de alguns painéis com Docker, todo mundo chega com o mesmo
-    /// endereço, e um grupo de amigos não pode esbarrar neles.
+    /// Generous on purpose: behind some Docker hosting panels, everyone arrives with the same
+    /// address, and a group of friends must not run into these.
     fn default() -> Self {
         Self {
             connections_per_ip: 64,
@@ -36,7 +36,7 @@ impl Default for Limits {
     }
 }
 
-/// Balde de fichas: até `burst` de uma vez, repostas a `per_sec`.
+/// Token bucket: up to `burst` at once, refilled at `per_sec`.
 pub struct RateLimit {
     per_sec: f64,
     burst: f64,
@@ -77,7 +77,7 @@ struct Address {
     servers: RateLimit,
 }
 
-/// A partir de quantos endereços na tabela vale a pena limpá-la.
+/// Number of addresses in the table from which sweeping it is worthwhile.
 const SWEEP_AT: usize = 4096;
 
 pub struct Gate {
@@ -87,11 +87,11 @@ pub struct Gate {
 
 struct Table {
     map: HashMap<IpAddr, Address>,
-    /// Tamanho que dispara a próxima limpeza.
+    /// Size that triggers the next sweep.
     sweep_at: usize,
 }
 
-/// Uma conexão aberta; ao ser descartada, libera a vaga do endereço.
+/// An open connection; dropping it frees the address's slot.
 pub struct Permit {
     gate: Arc<Gate>,
     ip: IpAddr,
@@ -105,7 +105,7 @@ impl Drop for Permit {
     }
 }
 
-/// Em IPv6 cada pessoa recebe um bloco inteiro, então o limite vale para o /64.
+/// In IPv6 each person gets a whole block, so the limit applies to the /64.
 fn block(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V6(v6) => {
@@ -124,8 +124,8 @@ impl Gate {
     fn with<T>(&self, ip: IpAddr, f: impl FnOnce(&mut Address) -> T) -> T {
         let hourly = |n: u32| RateLimit::new(f64::from(n) / 3600.0, f64::from(n));
         let mut table = self.addresses.lock().unwrap();
-        // Esquece quem não tem conexão nem histórico, para a tabela não crescer sem fim. A próxima
-        // limpeza só vem quando ela dobrar, para não percorrê-la a cada tentativa.
+        // Forgets those with no connection or history, so the table doesn't grow forever. The next
+        // sweep only comes once it doubles, to avoid walking it on every attempt.
         if table.map.len() >= table.sweep_at {
             table.map.retain(|_, a| {
                 a.open > 0 || !(a.attempts.is_full() && a.users.is_full() && a.servers.is_full())
@@ -166,20 +166,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn limita_por_endereco() {
+    fn limits_per_address() {
         let gate = Arc::new(Gate::new(Limits { connections_per_ip: 2, attempts_per_ip: 4, ..Default::default() }));
         let (one, other) = ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap());
         let first = gate.enter(one).unwrap();
         let _second = gate.enter(one).unwrap();
-        assert!(gate.enter(one).is_none(), "conexões demais");
-        assert!(gate.enter(other).is_some(), "outro endereço não é afetado");
+        assert!(gate.enter(one).is_none(), "too many connections");
+        assert!(gate.enter(other).is_some(), "another address is not affected");
         drop(first);
         assert!(gate.enter(one).is_some());
-        assert!(gate.enter(one).is_none(), "tentativas demais");
+        assert!(gate.enter(one).is_none(), "too many attempts");
     }
 
     #[test]
-    fn junta_o_bloco_ipv6() {
+    fn groups_the_ipv6_block() {
         let a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
         let b: IpAddr = "2001:db8:1:2:ffff::9".parse().unwrap();
         assert_eq!(block(a), block(b));

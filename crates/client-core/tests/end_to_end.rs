@@ -1,18 +1,18 @@
-//! Apps de verdade conversando por um servidor de verdade: as chaves acompanham quem entra e sai,
-//! e o que passa pelo servidor não serve para quem não tem o convite.
+//! Real apps talking through a real server: the keys follow who comes and goes, and what passes
+//! through the server is of no use without the invite.
 
-mod comum;
+mod common;
 
-use comum::*;
+use common::*;
 use std::time::Duration;
 use tokio::time::timeout;
 use vozerio_client_core::{
-    Client, Invite, View,
+    Client, Invite, JoinError, Notice, Status, View,
     e2ee::{Call, Media, mixer_id},
 };
 use vozerio_protocol::*;
 
-/// Nomes de quem aparece no grupo em que o app está, se a chamada já estiver cifrada.
+/// Names of those shown in the group the app is in, if the call is already encrypted.
 fn secured_people(view: &View) -> Vec<String> {
     let Some(current) = view.snapshot.current_group.filter(|_| view.secured) else { return Vec::new() };
     let groups = view.snapshot.servers.iter().flat_map(|s| &s.groups);
@@ -23,29 +23,29 @@ fn secured_people(view: &View) -> Vec<String> {
 }
 
 async fn sees(client: &Client, names: &[&str]) {
-    wait(client, &format!("chamada cifrada com {names:?}"), |v| secured_people(v) == names).await;
+    wait(client, &format!("an encrypted call with {names:?}"), |v| secured_people(v) == names).await;
 }
 
 async fn member_of_one(client: &Client) -> View {
-    wait(client, "entrar no servidor", |v| !v.snapshot.servers.is_empty()).await
+    wait(client, "joining the server", |v| !v.snapshot.servers.is_empty()).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn chamada_cifrada_entre_apps() {
+async fn an_encrypted_call_between_apps() {
     let dir = Dir::new("apps");
     let addr = server(&dir, Limits::default());
 
     let ana = app(&dir, &addr, 1, "Ana");
-    wait(&ana, "conectar", |v| v.fingerprint.is_some()).await;
-    ana.send(ClientMsg::CreateServer { name: "Casa".into(), color: ServerColor::Ipe });
+    wait(&ana, "connecting", |v| v.fingerprint.is_some()).await;
+    ana.send(ClientMsg::CreateServer { name: "Home".into(), color: ServerColor::Ipe });
     let view = member_of_one(&ana).await;
     let server = view.snapshot.servers[0].clone();
     let group = server.groups[0].id;
-    // Quem criou já tem o segredo e pode convidar.
-    let invite = ana.invite_for(&server).expect("sem convite completo");
+    // Whoever created it already has the secret and can invite.
+    let invite = ana.invite_for(&server).expect("no full invite");
 
     let bia = app(&dir, &addr, 2, "Bia");
-    wait(&bia, "conectar", |v| v.fingerprint.is_some()).await;
+    wait(&bia, "connecting", |v| v.fingerprint.is_some()).await;
     assert_eq!(bia.join(&invite).unwrap(), server.invite);
     member_of_one(&bia).await;
 
@@ -55,34 +55,34 @@ async fn chamada_cifrada_entre_apps() {
     sees(&bia, &["Ana", "Bia"]).await;
     sees(&ana, &["Ana", "Bia"]).await;
 
-    // Só com o código curto, o app nem pede para entrar.
+    // With only the short code, the app does not even ask to join.
     let caio = app(&dir, &addr, 3, "Caio");
-    wait(&caio, "conectar", |v| v.fingerprint.is_some()).await;
-    assert!(caio.join(&server.invite).unwrap_err().contains("incompleto"));
+    wait(&caio, "connecting", |v| v.fingerprint.is_some()).await;
+    assert_eq!(caio.join(&server.invite), Err(JoinError::Incomplete));
     caio.send(ClientMsg::JoinServer { invite: server.invite.clone() });
     member_of_one(&caio).await;
     caio.enter_group(group);
-    wait(&caio, "aviso de convite", |v| v.notice.as_ref().is_some_and(|n| n.contains("convite completo"))).await;
+    wait(&caio, "the invite notice", |v| v.notice == Some(Notice::NeedFullInvite)).await;
     assert_eq!(caio.view().snapshot.current_group, None);
 
-    // Com um segredo inventado, quem está na chamada recusa.
+    // With a made-up secret, those in the call refuse.
     let print = caio.view().fingerprint.unwrap().1;
     let eva = app(&dir, &addr, 4, "Eva");
-    wait(&eva, "conectar", |v| v.fingerprint.is_some()).await;
+    wait(&eva, "connecting", |v| v.fingerprint.is_some()).await;
     eva.join(&Invite::new(&server.invite, [9; 16], &print).unwrap().text()).unwrap();
     member_of_one(&eva).await;
     eva.enter_group(group);
-    wait(&eva, "recusa", |v| v.notice.as_ref().is_some_and(|n| n.contains("desatualizado"))).await;
-    wait(&eva, "sair do grupo", |v| v.snapshot.current_group.is_none() && !v.secured).await;
+    wait(&eva, "the refusal", |v| v.notice == Some(Notice::Refused(Refusal::OutdatedInvite))).await;
+    wait(&eva, "leaving the group", |v| v.snapshot.current_group.is_none() && !v.secured).await;
     sees(&ana, &["Ana", "Bia"]).await;
 
-    // Convite de outro servidor é barrado antes de sair do computador.
+    // Another server's invite is stopped before leaving the computer.
     let elsewhere = Invite::new(&server.invite, [9; 16], &"ab".repeat(32)).unwrap().text();
-    assert_eq!(eva.join(&elsewhere).unwrap_err(), "Esse convite é de outro servidor.");
+    assert_eq!(eva.join(&elsewhere), Err(JoinError::OtherServer));
 
-    // Entra mais gente, sai quem fazia as trocas e volta: as chaves acompanham.
+    // More people come in, whoever made the changes leaves and returns: the keys follow.
     let davi = app(&dir, &addr, 5, "Davi");
-    wait(&davi, "conectar", |v| v.fingerprint.is_some()).await;
+    wait(&davi, "connecting", |v| v.fingerprint.is_some()).await;
     davi.join(&invite).unwrap();
     member_of_one(&davi).await;
     davi.enter_group(group);
@@ -97,16 +97,16 @@ async fn chamada_cifrada_entre_apps() {
         sees(who, &["Ana", "Bia", "Davi"]).await;
     }
 
-    // Quem cai some das chaves.
+    // Whoever drops leaves the keys.
     bia.disconnect();
     sees(&ana, &["Ana", "Davi"]).await;
     sees(&davi, &["Ana", "Davi"]).await;
 
-    // Trocar de grupo recomeça as chaves no grupo novo.
-    ana.send(ClientMsg::CreateGroup { server: server.id, name: "Jogos".into() });
-    let view = wait(&ana, "grupo novo", |v| v.snapshot.servers[0].groups.len() == 2).await;
+    // Changing groups starts the keys over in the new one.
+    ana.send(ClientMsg::CreateGroup { server: server.id, name: "Games".into() });
+    let view = wait(&ana, "the new group", |v| v.snapshot.servers[0].groups.len() == 2).await;
     let games = view.snapshot.servers[0].groups[1].id;
-    wait(&davi, "grupo novo", |v| v.snapshot.servers[0].groups.len() == 2).await;
+    wait(&davi, "the new group", |v| v.snapshot.servers[0].groups.len() == 2).await;
     ana.enter_group(games);
     sees(&ana, &["Ana"]).await;
     sees(&davi, &["Davi"]).await;
@@ -115,7 +115,75 @@ async fn chamada_cifrada_entre_apps() {
     sees(&davi, &["Ana", "Davi"]).await;
 }
 
-/// Um participante montado com as mesmas peças do app, para olhar os bytes que passam.
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_a_member_shuts_them_out() {
+    let dir = Dir::new("removal");
+    let addr = server(&dir, Limits::default());
+
+    let ana = app(&dir, &addr, 1, "Ana");
+    wait(&ana, "connecting", |v| v.fingerprint.is_some()).await;
+    ana.send(ClientMsg::CreateServer { name: "Home".into(), color: ServerColor::Ipe });
+    let server = member_of_one(&ana).await.snapshot.servers[0].clone();
+    let group = server.groups[0].id;
+    let old_invite = ana.invite_for(&server).expect("no full invite");
+
+    let bia = app(&dir, &addr, 2, "Bia");
+    let caio = app(&dir, &addr, 3, "Caio");
+    for who in [&bia, &caio] {
+        wait(who, "connecting", |v| v.fingerprint.is_some()).await;
+        who.join(&old_invite).unwrap();
+        member_of_one(who).await;
+    }
+    for who in [&ana, &bia, &caio] {
+        who.enter_group(group);
+    }
+    for who in [&ana, &bia, &caio] {
+        sees(who, &["Ana", "Bia", "Caio"]).await;
+    }
+
+    ana.send(ClientMsg::RemoveMember { server: server.id, user: key(3).verifying_key().to_bytes() });
+    wait(&caio, "losing the server", |v| v.snapshot.servers.is_empty() && v.snapshot.current_group.is_none()).await;
+    wait(&caio, "losing the keys", |v| !v.secured).await;
+    // The call made with the old invite is closed for those who stay.
+    for who in [&ana, &bia] {
+        wait(who, "the call closing", |v| v.notice == Some(Notice::InviteChanged) && !v.secured).await;
+        wait(who, "leaving the group", |v| v.snapshot.current_group.is_none()).await;
+        who.clear_notice();
+    }
+
+    // The invite the removed person knows stops working.
+    caio.join(&old_invite).unwrap();
+    wait(&caio, "the refusal", |v| v.notice == Some(Notice::Refused(Refusal::InviteNotFound))).await;
+    assert!(caio.view().snapshot.servers.is_empty());
+
+    // Who stays needs the new one, which the owner now has.
+    let server = ana.view().snapshot.servers[0].clone();
+    let new_invite = ana.invite_for(&server).expect("no new invite");
+    assert_ne!(new_invite, old_invite);
+    bia.enter_group(group);
+    wait(&bia, "asking for the invite", |v| v.notice == Some(Notice::NeedFullInvite)).await;
+    bia.join(&new_invite).unwrap();
+    ana.enter_group(group);
+    sees(&ana, &["Ana"]).await;
+    bia.enter_group(group);
+    sees(&ana, &["Ana", "Bia"]).await;
+    sees(&bia, &["Ana", "Bia"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_server_can_be_left_behind() {
+    let dir = Dir::new("changed");
+    let addr = server(&dir, Limits::default());
+    let ana = app(&dir, &addr, 1, "Ana");
+    wait(&ana, "connecting", |v| v.fingerprint.is_some()).await;
+
+    ana.connect(&addr, "Ana", Some("another certificate".into()));
+    wait(&ana, "noticing the change", |v| matches!(v.status, Status::ServerChanged { .. })).await;
+    ana.disconnect();
+    wait(&ana, "going back to the address", |v| matches!(v.status, Status::Offline)).await;
+}
+
+/// A participant built from the same parts as the app, to look at the bytes going by.
 struct Peer {
     link: vozerio_client_core::net::Link,
     call: Call,
@@ -142,11 +210,11 @@ fn tone() -> Vec<Vec<u8>> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn o_servidor_so_ve_bytes_cifrados() {
+async fn the_server_only_sees_encrypted_bytes() {
     let dir = Dir::new("bytes");
     let addr = server(&dir, Limits::default());
     let mut ana = join(&addr, 1, "Ana").await;
-    send(&mut ana, ClientMsg::CreateServer { name: "Casa".into(), color: ServerColor::Ipe }).await;
+    send(&mut ana, ClientMsg::CreateServer { name: "Home".into(), color: ServerColor::Ipe }).await;
     let s = state_where(&mut ana, |s| !s.servers.is_empty()).await;
     let (code, group) = (s.servers[0].invite.clone(), s.servers[0].groups[0].id);
     drop(ana);
@@ -197,11 +265,11 @@ async fn o_servidor_so_ve_bytes_cifrados() {
         let plain = [&(seq as u32).to_be_bytes()[..], &frame].concat();
         ana.link.conn.send_datagram(ana.media.seal(&plain).unwrap().into()).unwrap();
         let got = timeout(Duration::from_secs(5), bia.link.conn.read_datagram()).await.unwrap().unwrap();
-        assert!(!got.windows(8).any(|w| frame.windows(8).any(|f| f == w)), "o áudio passou aberto");
-        let open = bia.media.open(&got).expect("quem tem o convite ouve");
+        assert!(!got.windows(8).any(|w| frame.windows(8).any(|f| f == w)), "the audio went through in the open");
+        let open = bia.media.open(&got).expect("whoever has the invite hears");
         assert_eq!(open, [&ana_speaker.to_be_bytes()[..], &plain].concat());
         let mut pcm = [0.0; 960];
         assert_eq!(decoder.decode_float(&open[8..], &mut pcm, false).unwrap(), 960);
-        assert_eq!(bia.media.open(&got), None, "o mesmo quadro outra vez");
+        assert_eq!(bia.media.open(&got), None, "the same frame again");
     }
 }

@@ -1,22 +1,22 @@
-//! Fila que reordena os quadros de uma pessoa e absorve a variação de atraso da rede.
+//! Queue that reorders one person's frames and absorbs network delay variation.
 
 use bytes::Bytes;
 use std::collections::BTreeMap;
 
-/// Quadros guardados antes de começar a tocar (60 ms).
+/// Frames buffered before playback starts (60 ms).
 const START_DEPTH: usize = 3;
-/// Acima disto, descarta os mais antigos para o atraso não crescer (200 ms).
+/// Above this, drops the oldest ones so delay doesn't grow (200 ms).
 const MAX_DEPTH: usize = 10;
-/// Quadros seguidos disfarçados antes de considerar que a fala parou.
+/// Consecutive frames concealed before deciding the speech has stopped.
 const MAX_CONCEALED: u32 = 3;
-/// Um salto maior que este na sequência reinicia a fila.
+/// A jump in the sequence larger than this resets the queue.
 const MAX_JUMP: u32 = 250;
 
 #[derive(Debug, PartialEq)]
 pub enum Playout {
     Silence,
     Frame(Bytes),
-    /// Faltou um quadro. `next` é o seguinte, se já chegou, e permite recuperar via FEC.
+    /// A frame is missing. `next` is the one after it, if it has arrived, and allows FEC recovery.
     Lost { next: Option<Bytes> },
 }
 
@@ -35,9 +35,9 @@ impl Jitter {
         if self.started {
             if seq < self.next {
                 if self.playing && self.next - seq <= MAX_JUMP {
-                    return; // chegou tarde
+                    return; // arrived late
                 }
-                // Entre falas, ou muito atrás: quem fala recomeçou a contagem (voltou à chamada).
+                // Between stretches of speech, or far behind: the speaker restarted counting (rejoined).
                 *self = Self::default();
             } else if seq - self.next > MAX_JUMP {
                 self.frames.clear();
@@ -56,14 +56,14 @@ impl Jitter {
         }
     }
 
-    /// Chamado uma vez a cada 20 ms de áudio tocado.
+    /// Called once per 20 ms of audio played.
     pub fn pop(&mut self) -> Playout {
         if !self.playing {
             let Some((&first, _)) = self.frames.first_key_value() else {
                 self.waited = 0;
                 return Playout::Silence;
             };
-            // Falas curtas não chegam a START_DEPTH; por isso a espera também tem limite.
+            // Short utterances never reach START_DEPTH, so the wait is bounded too.
             self.waited += 1;
             if self.frames.len() < START_DEPTH && self.waited <= START_DEPTH {
                 return Playout::Silence;
@@ -78,7 +78,7 @@ impl Jitter {
             self.next += 1;
             self.concealed = 0;
             if data.is_empty() {
-                self.playing = false; // fim do trecho de fala
+                self.playing = false; // end of the stretch of speech
                 return Playout::Silence;
             }
             return Playout::Frame(data);
@@ -89,7 +89,7 @@ impl Jitter {
             return Playout::Silence;
         }
         if self.frames.is_empty() {
-            // Pode ser só atraso: espera o mesmo quadro.
+            // May just be delay: wait for the same frame.
             return Playout::Lost { next: None };
         }
         self.next += 1;
@@ -107,7 +107,7 @@ mod tests {
     }
 
     #[test]
-    fn reordena() {
+    fn reorders() {
         let mut j = Jitter::default();
         for n in [2, 0, 1] {
             j.push(n, frame(n));
@@ -118,7 +118,7 @@ mod tests {
     }
 
     #[test]
-    fn perda_oferece_proximo_quadro() {
+    fn loss_offers_the_next_frame() {
         let mut j = Jitter::default();
         for n in [0, 2, 3] {
             j.push(n, frame(n));
@@ -129,7 +129,7 @@ mod tests {
     }
 
     #[test]
-    fn atraso_nao_perde_quadro() {
+    fn delay_does_not_lose_a_frame() {
         let mut j = Jitter::default();
         (0..3).for_each(|n| j.push(n, frame(n)));
         (0..3).for_each(|_| _ = j.pop());
@@ -139,7 +139,7 @@ mod tests {
     }
 
     #[test]
-    fn fala_curta_toca_e_fim_silencia() {
+    fn short_speech_plays_and_end_goes_silent() {
         let mut j = Jitter::default();
         j.push(0, frame(0));
         j.push(1, Bytes::new());
@@ -149,7 +149,7 @@ mod tests {
     }
 
     #[test]
-    fn limita_atraso_e_ignora_atrasados() {
+    fn caps_delay_and_ignores_late_frames() {
         let mut j = Jitter::default();
         (0..40).for_each(|n| j.push(n, frame(n)));
         assert!(j.frames.len() <= MAX_DEPTH);
@@ -160,18 +160,18 @@ mod tests {
     }
 
     #[test]
-    fn quem_volta_a_contar_do_zero_e_ouvido() {
+    fn speaker_who_restarts_from_zero_is_heard() {
         for spoken in [3, 1000] {
             let mut j = Jitter::default();
             (spoken..spoken + 3).for_each(|n| j.push(n, frame(n)));
             while j.pop() != Playout::Silence {}
             (0..3).for_each(|n| j.push(n, frame(n)));
-            assert_eq!(j.pop(), Playout::Frame(frame(0)), "depois de {spoken} quadros");
+            assert_eq!(j.pop(), Playout::Frame(frame(0)), "after {spoken} frames");
         }
     }
 
     #[test]
-    fn salto_grande_reinicia() {
+    fn large_jump_resets() {
         let mut j = Jitter::default();
         (0..3).for_each(|n| j.push(n, frame(n)));
         j.pop();

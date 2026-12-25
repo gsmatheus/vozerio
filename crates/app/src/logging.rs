@@ -1,5 +1,5 @@
-//! Registro em arquivo e aviso de erro. No Windows a versão final não tem terminal, então é por aqui
-//! que se descobre por que o app não abriu.
+//! Log file and error warnings. The released Windows build has no terminal, so this is where to find
+//! out why the app did not open.
 
 use std::backtrace::Backtrace;
 use std::fs::{self, File};
@@ -10,12 +10,14 @@ use std::sync::{Mutex, PoisonError};
 use tracing_subscriber::EnvFilter;
 use vozerio_client_core::Profile;
 
-/// Passando disso, o arquivo para de crescer até o app ser aberto de novo.
+use crate::i18n::t;
+
+/// Past this, the file stops growing until the app is opened again.
 const LIMIT: u64 = 5 * 1024 * 1024;
 
 static FILE: Mutex<Option<(File, u64)>> = Mutex::new(None);
 
-/// `logs`, ao lado da identidade; sem pasta de configuração, a pasta temporária.
+/// `logs`, next to the identity; without a configuration folder, the temporary one.
 fn dir() -> PathBuf {
     let dir = Profile::default_dir().map(|d| d.join("logs"));
     match dir {
@@ -28,15 +30,15 @@ fn path() -> PathBuf {
     dir().join("vozerio.log")
 }
 
-/// Cada abertura começa um arquivo e guarda o anterior. `keep` continua o que já existe.
+/// Each start begins a file and keeps the previous one. `keep` goes on with the existing one.
 pub fn start(keep: bool) {
-    // Aberto por um terminal, o app escreve nele também.
+    // Opened from a terminal, the app writes there too.
     #[cfg(windows)]
     windows::attach_console();
 
     let path = path();
     if !keep {
-        let _ = fs::rename(&path, path.with_file_name("vozerio-anterior.log"));
+        let _ = fs::rename(&path, path.with_file_name("vozerio-previous.log"));
     }
     let file = File::options().create(true).append(true).open(&path).ok();
     *FILE.lock().unwrap_or_else(PoisonError::into_inner) = file.map(|f| (f, 0));
@@ -47,10 +49,10 @@ pub fn start(keep: bool) {
 
     std::panic::set_hook(Box::new(|info| {
         let trace = Backtrace::force_capture();
-        // Numa thread secundária o app segue aberto: basta registrar.
+        // On a secondary thread the app stays open: logging it is enough.
         if std::thread::current().name() == Some("main") {
             tracing::error!("{info}\n{trace}");
-            alert(&format!("O Vozerio parou.\n\n{info}"));
+            alert(&format!("{}\n\n{info}", t().app_stopped));
         } else {
             tracing::error!("thread {:?}: {info}\n{trace}", std::thread::current().name());
         }
@@ -59,7 +61,7 @@ pub fn start(keep: bool) {
     windows::catch_crashes();
 
     tracing::info!(
-        "Vozerio {} em {} {}, registro em {}",
+        "Vozerio {} on {} {}, logging to {}",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         std::env::consts::ARCH,
@@ -67,13 +69,13 @@ pub fn start(keep: bool) {
     );
 }
 
-/// Quem desenha a janela: é o que mais varia de um computador para outro.
+/// What draws the window: it is what varies the most between computers.
 pub fn graphics(cc: &eframe::CreationContext<'_>) {
     if let Some(gl) = &cc.gl {
         use eframe::glow::{self, HasContext as _};
-        // SAFETY: o contexto está ativo durante a criação do app, e só há leitura.
+        // SAFETY: the context is current while the app is created, and this only reads.
         let get = |what| unsafe { gl.get_parameter_string(what) };
-        tracing::info!("OpenGL {} em {} ({})", get(glow::VERSION), get(glow::RENDERER), get(glow::VENDOR));
+        tracing::info!("OpenGL {} on {} ({})", get(glow::VERSION), get(glow::RENDERER), get(glow::VENDOR));
     }
     #[cfg(windows)]
     if let Some(state) = &cc.wgpu_render_state {
@@ -81,15 +83,15 @@ pub fn graphics(cc: &eframe::CreationContext<'_>) {
     }
 }
 
-/// Erro que impede o app de continuar: vai para o registro e, no Windows, para uma caixa na tela.
+/// An error the app cannot go on from: it goes to the log and, on Windows, to a box on screen.
 pub fn fatal(error: &str) {
     tracing::error!("{error}");
-    alert(&format!("O Vozerio não conseguiu abrir.\n\n{error}"));
+    alert(&format!("{}\n\n{error}", t().app_not_opened));
 }
 
 fn alert(text: &str) {
     #[cfg(windows)]
-    windows::message_box(&format!("{text}\n\nDetalhes em:\n{}", path().display()));
+    windows::message_box(&format!("{text}\n\n{}\n{}", t().details_in, path().display()));
     #[cfg(not(windows))]
     let _ = text;
 }
@@ -122,35 +124,38 @@ mod windows {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 
     pub fn attach_console() {
-        // SAFETY: sem argumentos por referência; falha sem efeito se não houver terminal.
+        // SAFETY: no arguments by reference; it fails harmlessly if there is no terminal.
         unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     }
 
     pub fn message_box(text: &str) {
-        // Os testes automáticos não têm quem feche a caixa.
+        // Automated tests have nobody to close the box.
         if std::env::var_os("VOZERIO_NO_DIALOG").is_some() {
             return;
         }
         let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
         let (text, title) = (wide(text), wide("Vozerio"));
-        // SAFETY: os dois textos terminam em zero e vivem até a função voltar.
+        // SAFETY: both texts end in zero and live until the function returns.
         unsafe { MessageBoxW(null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
     }
 
-    /// Falhas dentro de um driver não são `panic`: sem isto o app some sem deixar nada.
+    /// Crashes inside a driver are not panics: without this the app vanishes leaving nothing.
     pub fn catch_crashes() {
-        // SAFETY: a função tem a assinatura que o Windows espera e vale pelo processo inteiro.
+        // SAFETY: the function has the signature Windows expects and lasts for the whole process.
         unsafe { SetUnhandledExceptionFilter(Some(crash)) };
     }
 
     unsafe extern "system" fn crash(info: *const EXCEPTION_POINTERS) -> i32 {
-        // SAFETY: o Windows entrega ponteiros válidos enquanto a função roda.
+        // SAFETY: Windows hands over pointers that are valid while the function runs.
         let record = unsafe { info.as_ref().and_then(|i| i.ExceptionRecord.as_ref()) };
         let (code, address) = record.map_or((0, null_mut()), |r| (r.ExceptionCode, r.ExceptionAddress));
-        super::fatal(&format!(
-            "O Windows encerrou o app (código {code:#010x} em {address:p}). Costuma ser o driver de vídeo ou de som."
+        let code = format!("{code:#010x}");
+        let address = format!("{address:p}");
+        super::fatal(&crate::i18n::fill(
+            &crate::i18n::t().windows_closed_app,
+            &[("code", &code), ("address", &address)],
         ));
-        // Segue a busca, para o Visualizador de Eventos registrar a falha também.
+        // Keep searching, so the Event Viewer records the crash too.
         0
     }
 }

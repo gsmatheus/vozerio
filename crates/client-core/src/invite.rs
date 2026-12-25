@@ -1,7 +1,7 @@
-//! O convite completo e o cofre dos segredos.
+//! The full invite and the vault of secrets.
 //!
-//! Um convite é `código + segredo + impressão do servidor`. O servidor só conhece o código; o segredo
-//! passa apenas de pessoa para pessoa e é o que impede o próprio servidor de entrar nas chamadas.
+//! An invite is `code + secret + server fingerprint`. The server only knows the code; the secret only
+//! passes from person to person and is what keeps the server itself out of the calls.
 
 use anyhow::{Context, Result, anyhow};
 use std::{
@@ -10,12 +10,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Os mesmos caracteres dos códigos do servidor, sem os que se confundem (0/O, 1/I/L).
+/// The same characters as the server's codes, without the look-alikes (0/O, 1/I/L).
 const ALPHABET: &[u8; 31] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 const CODE_CHARS: usize = 10;
-/// 26 caracteres guardam 128 bits.
+/// 26 characters hold 128 bits.
 const SECRET_CHARS: usize = 26;
-/// 16 caracteres guardam 79 bits da impressão digital, o bastante para não dar para forjar.
+/// 16 characters hold 79 bits of the fingerprint, enough that it cannot be forged.
 const PRINT_CHARS: usize = 16;
 pub const INVITE_CHARS: usize = CODE_CHARS + SECRET_CHARS + PRINT_CHARS;
 
@@ -23,7 +23,7 @@ pub type Secret = [u8; 16];
 
 #[derive(Clone, PartialEq)]
 pub struct Invite {
-    /// A parte que vai para o servidor.
+    /// The part that goes to the server.
     pub code: String,
     pub secret: Secret,
     print: u128,
@@ -34,7 +34,7 @@ impl Invite {
         Some(Self { code: code.to_owned(), secret, print: print_of(fingerprint)? })
     }
 
-    /// Aceita o texto com ou sem traços e espaços.
+    /// Accepts the text with or without dashes and spaces.
     pub fn parse(input: &str) -> Option<Self> {
         let chars: Vec<u8> =
             input.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_uppercase() as u8).collect();
@@ -50,7 +50,7 @@ impl Invite {
         })
     }
 
-    /// O texto para copiar, em blocos de cinco.
+    /// The text to copy, in blocks of five.
     pub fn text(&self) -> String {
         let all = format!(
             "{}{}{}",
@@ -68,7 +68,7 @@ impl Invite {
         out
     }
 
-    /// O convite foi feito para o servidor com este certificado?
+    /// Was the invite made for the server with this certificate?
     pub fn is_for(&self, fingerprint: &str) -> bool {
         print_of(fingerprint) == Some(self.print)
     }
@@ -95,19 +95,19 @@ fn decode(chars: &[u8]) -> Option<u128> {
     })
 }
 
-/// A que o segredo pertence: ao código **naquele** servidor. Outro servidor que repita o código não
-/// faz o app usar o mesmo segredo.
+/// What a secret belongs to: the code **on that** server. Another server repeating the code does not
+/// make the app use the same secret.
 pub fn scope(fingerprint: &str, code: &str) -> String {
     format!("{fingerprint}/{code}")
 }
 
 pub fn new_secret() -> Result<Secret> {
     let mut secret = Secret::default();
-    getrandom::fill(&mut secret).map_err(|e| anyhow!("gerador aleatório: {e}"))?;
+    getrandom::fill(&mut secret).map_err(|e| anyhow!("random generator: {e}"))?;
     Ok(secret)
 }
 
-/// Segredos dos servidores em que a pessoa está, por `scope`. Nunca vão para o registro.
+/// Secrets of the servers the person is in, by `scope`. They never go to the log.
 pub struct Vault {
     path: PathBuf,
     secrets: BTreeMap<String, String>,
@@ -115,11 +115,11 @@ pub struct Vault {
 
 impl Vault {
     pub fn open(dir: &Path) -> Result<Self> {
-        let path = dir.join("convites.json");
+        let path = dir.join("invites.json");
         let secrets = match std::fs::read(&path) {
-            Ok(raw) => serde_json::from_slice(&raw).with_context(|| format!("lendo {}", path.display()))?,
+            Ok(raw) => serde_json::from_slice(&raw).with_context(|| format!("reading {}", path.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
-            Err(e) => return Err(e).with_context(|| format!("lendo {}", path.display())),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
         Ok(Self { path, secrets })
     }
@@ -130,7 +130,7 @@ impl Vault {
 
     pub fn put(&mut self, scope: &str, secret: Secret) -> Result<()> {
         let hex = format!("{:032x}", u128::from_be_bytes(secret));
-        // Só passa a valer na memória depois de gravado, para uma falha não parecer sucesso depois.
+        // Only counts in memory once written, so a failure does not look like success later.
         let mut secrets = self.secrets.clone();
         if secrets.insert(scope.to_owned(), hex.clone()) == Some(hex) {
             return Ok(());
@@ -155,7 +155,7 @@ mod tests {
     const PRINT: &str = "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100";
 
     #[test]
-    fn convite_vai_e_volta() {
+    fn invite_round_trip() {
         for secret in [[0; 16], [255; 16], new_secret().unwrap()] {
             let invite = Invite::new("K7QF2MXR9T", secret, PRINT).unwrap();
             let text = invite.text();
@@ -168,17 +168,17 @@ mod tests {
     }
 
     #[test]
-    fn recusa_convite_incompleto_ou_estranho() {
+    fn incomplete_or_odd_invites_are_refused() {
         for bad in ["", "K7QF2MXR9T", &"A".repeat(INVITE_CHARS - 1), &"0".repeat(INVITE_CHARS)] {
             assert!(Invite::parse(bad).is_none(), "{bad}");
         }
-        // 26 caracteres altos passam de 128 bits.
+        // 26 high characters exceed 128 bits.
         assert!(Invite::parse(&format!("K7QF2MXR9T{}{}", "9".repeat(SECRET_CHARS), "A".repeat(PRINT_CHARS))).is_none());
     }
 
     #[test]
-    fn cofre_guarda_e_protege() {
-        let dir = std::env::temp_dir().join(format!("vozerio-cofre-{}", std::process::id()));
+    fn vault_keeps_and_protects() {
+        let dir = std::env::temp_dir().join(format!("vozerio-vault-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut vault = Vault::open(&dir).unwrap();
@@ -189,7 +189,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(dir.join("convites.json")).unwrap().permissions().mode();
+            let mode = std::fs::metadata(dir.join("invites.json")).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
         std::fs::remove_dir_all(&dir).unwrap();

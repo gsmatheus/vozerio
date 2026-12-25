@@ -1,8 +1,8 @@
-//! Microfone → Opus → rede, e rede → Opus → alto-falante.
+//! Microphone → Opus → network, and network → Opus → speaker.
 //!
-//! Os callbacks da placa de som só copiam amostras de/para filas sem bloqueio. Todo o resto
-//! (codec, mixagem) roda em uma thread própria. O ritmo da reprodução vem da própria placa:
-//! um quadro novo só é produzido quando a fila de saída baixa.
+//! The sound card callbacks only copy samples to/from lock-free queues. Everything else
+//! (codec, mixing) runs on a thread of its own. Playback is paced by the card itself:
+//! a new frame is only produced when the output queue runs low.
 
 use crate::jitter::{Jitter, Playout};
 use anyhow::{Result, anyhow, bail};
@@ -29,48 +29,48 @@ use std::{
 use vozerio_protocol::{FRAME_SAMPLES, MAX_OPUS_BYTES, SAMPLE_RATE, SpeakerId};
 
 const BITRATE: i32 = 32_000;
-/// Continua transmitindo por este tempo depois que o volume cai, para não cortar palavras.
+/// Keeps transmitting for this long after the volume drops, so words aren't clipped.
 const GATE_HOLD: Duration = Duration::from_millis(400);
 const SPEAKING_FOR: Duration = Duration::from_millis(250);
 const REOPEN_AFTER: Duration = Duration::from_secs(2);
-/// De quanto em quanto tempo confere se o aparelho certo mudou.
+/// How often to check whether the right device has changed.
 const FOLLOW_DEVICE: Duration = Duration::from_secs(3);
-/// Quadros de volume guardados para desenhar a voz (20 ms cada).
+/// Volume frames kept to draw the voice (20 ms each).
 pub const HISTORY: usize = 160;
-/// Folga de "ouvir minha voz", para a reprodução não engasgar.
+/// Slack for "hear my voice", so playback doesn't stutter.
 const MONITOR_DELAY: usize = 3 * FRAME_SAMPLES;
 const CHIME: usize = SAMPLE_RATE as usize * 9 / 10;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Problem {
-    /// Nenhum aparelho encontrado.
+    /// No device found.
     Missing,
-    /// O aparelho existe, mas não abriu.
+    /// The device exists but failed to open.
     Failed,
 }
 
-/// Valores compartilhados entre a tela, a rede e a thread de áudio.
+/// Values shared between the UI, the network and the audio thread.
 #[derive(Default)]
 pub struct AudioShared {
     pub muted: AtomicBool,
     gate: AtomicU32,
     level: AtomicU32,
-    /// Não reinicia ao trocar de grupo: quem escuta usa a sequência para ordenar.
+    /// Not reset when switching groups: listeners order frames by the sequence.
     seq: AtomicU32,
     last_sent: Mutex<Option<Instant>>,
     speaking: Mutex<HashMap<SpeakerId, Instant>>,
-    /// Volume de cada pessoa no quadro que está tocando.
+    /// Each person's volume in the frame being played.
     voice_levels: Mutex<HashMap<SpeakerId, f32>>,
     history: Mutex<VecDeque<f32>>,
     mic_problem: Mutex<Option<Problem>>,
     output_problem: Mutex<Option<Problem>>,
-    /// Aparelhos escolhidos (microfone e saída); `None` é o padrão do sistema.
+    /// Chosen devices (microphone and output); `None` is the system default.
     chosen: Mutex<[Option<String>; 2]>,
     changed: AtomicU32,
-    /// Devolve a própria voz no fone, depois do corte de ruído.
+    /// Plays your own voice back to you, after the noise gate.
     pub hear_myself: AtomicBool,
     chime: AtomicBool,
-    /// Não abre microfone nem saída; os testes de chamada usam para não mexer no som da máquina.
+    /// Opens neither microphone nor output; call tests use it to leave the machine's sound alone.
     pub no_devices: AtomicBool,
 }
 
@@ -79,7 +79,7 @@ impl AudioShared {
         self.gate.store(gate.to_bits(), Relaxed);
     }
 
-    /// Volume atual do microfone (RMS, 0 a 1).
+    /// Current microphone volume (RMS, 0 to 1).
     pub fn level(&self) -> f32 {
         f32::from_bits(self.level.load(Relaxed))
     }
@@ -92,7 +92,7 @@ impl AudioShared {
         self.speaking.lock().unwrap().get(&speaker).is_some_and(|t| t.elapsed() < SPEAKING_FOR)
     }
 
-    /// Volumes mais recentes do microfone, do mais antigo para o mais novo.
+    /// Latest microphone volumes, oldest first.
     pub fn history(&self) -> Vec<f32> {
         self.history.lock().unwrap().iter().copied().collect()
     }
@@ -105,12 +105,12 @@ impl AudioShared {
         *self.output_problem.lock().unwrap()
     }
 
-    /// Volume da voz de outra pessoa do grupo, na mesma escala de `level`.
+    /// Voice volume of someone else in the group, on the same scale as `level`.
     pub fn voice_level(&self, speaker: SpeakerId) -> Option<f32> {
         self.voice_levels.lock().unwrap().get(&speaker).copied()
     }
 
-    /// Ninguém ouve a pessoa: por escolha dela ou por falta de microfone.
+    /// Nobody can hear this person: by choice or for lack of a microphone.
     pub fn is_closed(&self) -> bool {
         self.muted.load(Relaxed) || self.mic_problem().is_some()
     }
@@ -140,7 +140,7 @@ impl AudioShared {
     }
 }
 
-/// Áudio de uma chamada. O microfone fica aberto só enquanto isto existir.
+/// A call's audio. The microphone stays open only while this exists.
 pub struct Engine {
     voice: SyncSender<Bytes>,
     stop: Arc<AtomicBool>,
@@ -148,7 +148,7 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// `send` recebe pacotes prontos para o servidor (`seq + opus`).
+    /// `send` receives packets ready for the server (`seq + opus`).
     pub fn start(shared: Arc<AudioShared>, send: impl Fn(Bytes) + Send + 'static) -> Result<Self> {
         let (voice, packets) = sync_channel(256);
         let stop = Arc::new(AtomicBool::new(false));
@@ -201,16 +201,16 @@ impl Engine {
         Ok(Self { voice, stop, flush })
     }
 
-    /// Esquece o que está captado e na fila para tocar.
+    /// Drops what has been captured and what is queued to play.
     pub fn flush(&self) {
         self.flush.store(true, Relaxed);
     }
 
-    /// Entrega um pacote vindo do servidor (`falante + seq + opus`).
+    /// Hands over a packet from the server (`speaker + seq + opus`).
     pub fn receive(&self, packet: Bytes) {
-        // Fila cheia significa áudio travado; descartar é melhor que acumular atraso.
+        // A full queue means audio is stuck; dropping beats piling up delay.
         if let Err(TrySendError::Disconnected(_)) = self.voice.try_send(packet) {
-            tracing::warn!("a thread de áudio parou");
+            tracing::warn!("the audio thread stopped");
         }
     }
 }
@@ -221,7 +221,7 @@ impl Drop for Engine {
     }
 }
 
-// ---------- Codec e mixagem (não dependem da placa de som) ----------
+// ---------- Codec and mixing (independent of the sound card) ----------
 
 struct Capture {
     encoder: Encoder,
@@ -236,7 +236,7 @@ impl Capture {
         encoder.set_bitrate(Bitrate::Bits(BITRATE))?;
         encoder.set_inband_fec(true)?;
         encoder.set_packet_loss_perc(10)?;
-        // Taxa constante: o tamanho dos pacotes cifrados não revela o que está sendo dito.
+        // Constant bitrate: encrypted packet sizes don't reveal what is being said.
         encoder.set_vbr(false)?;
         Ok(Self { encoder, pending: Vec::new(), open_until: None, buf: [0; MAX_OPUS_BYTES] })
     }
@@ -245,7 +245,7 @@ impl Capture {
         self.pending.clear();
         self.open_until = None;
         if let Err(e) = self.encoder.reset_state() {
-            tracing::warn!("reiniciando o codificador: {e}");
+            tracing::warn!("resetting the encoder: {e}");
         }
     }
 
@@ -287,10 +287,10 @@ impl Capture {
                     send(packet(shared, &self.buf[..n]));
                     *shared.last_sent.lock().unwrap() = Some(now);
                 }
-                Err(e) => tracing::warn!("codificando voz: {e}"),
+                Err(e) => tracing::warn!("encoding voice: {e}"),
             }
         } else if was_open {
-            send(packet(shared, &[])); // fim do trecho de fala
+            send(packet(shared, &[])); // end of the stretch of speech
         }
     }
 }
@@ -313,12 +313,12 @@ struct Voice {
 struct Mixer {
     voices: HashMap<SpeakerId, Voice>,
     myself: VecDeque<f32>,
-    /// Posição no som de teste, se estiver tocando.
+    /// Position in the test sound, if it is playing.
     chime: Option<usize>,
 }
 
 impl Mixer {
-    /// Devolve quem está falando, se o pacote tiver voz.
+    /// Returns who is speaking, if the packet carries voice.
     fn receive(&mut self, mut packet: Bytes) -> Option<SpeakerId> {
         if packet.len() < 8 {
             return None;
@@ -345,13 +345,13 @@ impl Mixer {
         if self.myself.is_empty() {
             self.myself.extend([0.0; MONITOR_DELAY]);
         }
-        // Se a saída parar, não acumula atraso.
+        // If the output stalls, don't pile up delay.
         if self.myself.len() < 4 * MONITOR_DELAY {
             self.myself.extend(frame.iter().map(|s| if open { *s } else { 0.0 }));
         }
     }
 
-    /// Produz os próximos 20 ms com todas as vozes somadas.
+    /// Produces the next 20 ms with all voices summed.
     fn next_frame(&mut self) -> [f32; FRAME_SAMPLES] {
         let mut mix = [0.0; FRAME_SAMPLES];
         self.voices.retain(|_, v| v.last.elapsed() < Duration::from_secs(60));
@@ -366,7 +366,7 @@ impl Mixer {
                 Playout::Lost { next: Some(next) } => voice.decoder.decode_float(&next, &mut pcm, true),
                 Playout::Lost { next: None } => voice.decoder.decode_float(&[], &mut pcm, false),
             };
-            // Um quadro corrompido vira silêncio.
+            // A corrupt frame becomes silence.
             if decoded.is_ok() {
                 voice.level = rms(&pcm);
                 mix.iter_mut().zip(pcm).for_each(|(m, s)| *m += s);
@@ -387,7 +387,7 @@ fn rms(frame: &[f32]) -> f32 {
     (frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32).sqrt()
 }
 
-/// Som de teste: duas notas curtas que somem aos poucos.
+/// Test sound: two short notes that fade out.
 fn chime(n: usize) -> f32 {
     let note = |start: usize, hz: f32| {
         let Some(n) = n.checked_sub(start) else { return 0.0 };
@@ -397,7 +397,7 @@ fn chime(n: usize) -> f32 {
     note(0, 523.25) + note(SAMPLE_RATE as usize / 5, 783.99)
 }
 
-/// Interpolação linear: simples e suficiente para voz. Só atua se a placa não aceitar 48 kHz.
+/// Linear interpolation: simple and good enough for voice. Only acts if the card rejects 48 kHz.
 struct Resampler {
     step: f64,
     pos: f64,
@@ -425,7 +425,7 @@ impl Resampler {
     }
 }
 
-// ---------- Placa de som ----------
+// ---------- Sound card ----------
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeviceInfo {
@@ -437,12 +437,12 @@ pub struct DeviceInfo {
 pub struct DeviceList {
     pub microphones: Vec<DeviceInfo>,
     pub outputs: Vec<DeviceInfo>,
-    /// Nome dos aparelhos padrão do sistema.
+    /// Names of the system's default devices.
     pub default_microphone: Option<String>,
     pub default_output: Option<String>,
 }
 
-/// Consulta o sistema e pode demorar: não chame na thread da tela.
+/// Queries the system and may be slow: don't call it on the UI thread.
 pub fn list_devices() -> DeviceList {
     fn info(device: cpal::Device) -> Option<DeviceInfo> {
         let id = device.id().ok().filter(|id| !is_monitor(id))?;
@@ -466,7 +466,7 @@ enum Side {
     Output,
 }
 
-/// Aparelho escolhido ou, se ele não estiver ligado, o padrão do sistema.
+/// The chosen device or, if it isn't connected, the system default.
 fn find_device(host: &cpal::Host, side: Side, shared: &AudioShared) -> Option<cpal::Device> {
     let chosen = shared.chosen.lock().unwrap()[side as usize].clone();
     let chosen = chosen.and_then(|id| id.parse::<DeviceId>().ok()).and_then(|id| host.device_by_id(&id));
@@ -476,7 +476,7 @@ fn find_device(host: &cpal::Host, side: Side, shared: &AudioShared) -> Option<cp
     })
 }
 
-/// Um "monitor" grava o que sai na caixa de som; não é um microfone.
+/// A "monitor" records what comes out of the speakers; it is not a microphone.
 fn is_monitor(id: &DeviceId) -> bool {
     id.id().ends_with(".monitor")
 }
@@ -492,12 +492,12 @@ struct Devices {
     output: Option<Output>,
     retry_at: Option<Instant>,
     follow_at: Option<Instant>,
-    /// Última escolha de aparelhos aplicada.
+    /// Last device choice applied.
     applied: u32,
 }
 
 impl Devices {
-    /// Abre o que falta e reabre o que caiu (por exemplo, um fone desconectado).
+    /// Opens what is missing and reopens what dropped (for example, an unplugged headset).
     fn ensure_open(&mut self, shared: &AudioShared) {
         let now = Instant::now();
         if self.input.as_ref().is_some_and(|i| i.broken.load(Relaxed)) {
@@ -519,7 +519,7 @@ impl Devices {
         }
         self.retry_at = Some(now + REOPEN_AFTER);
         let host = self.host.insert(cpal::default_host());
-        // Os outros sistemas avisam sozinhos quando o aparelho padrão muda.
+        // Other sound systems report default device changes on their own.
         self.follow_at = is_pulse(host).then_some(now + FOLLOW_DEVICE);
         if self.output.is_none() {
             *shared.output_problem.lock().unwrap() = match find_device(host, Side::Output, shared) {
@@ -535,7 +535,7 @@ impl Devices {
         }
     }
 
-    /// Fecha o aparelho que deixou de ser o certo, por escolha da pessoa ou do sistema.
+    /// Closes a device that is no longer the right one, by the person's choice or the system's.
     fn close_replaced(&mut self, shared: &AudioShared) {
         let Some(host) = &self.host else { return };
         self.follow_at = is_pulse(host).then_some(Instant::now() + FOLLOW_DEVICE);
@@ -564,7 +564,7 @@ fn problem_of<T>(opened: Result<T>, slot: &mut Option<T>) -> Option<Problem> {
             None
         }
         Err(e) => {
-            tracing::warn!("abrindo aparelho de som: {e:#}");
+            tracing::warn!("opening sound device: {e:#}");
             Some(Problem::Failed)
         }
     }
@@ -572,7 +572,7 @@ fn problem_of<T>(opened: Result<T>, slot: &mut Option<T>) -> Option<Problem> {
 
 fn log_device(what: &str, device: &cpal::Device, format: SampleFormat, rate: u32) {
     let name = device.description().map(|d| d.name().to_owned()).unwrap_or_default();
-    tracing::info!("abrindo {what}: {name} ({format}, {rate} Hz)");
+    tracing::info!("opening {what}: {name} ({format}, {rate} Hz)");
 }
 
 struct Input {
@@ -588,14 +588,14 @@ impl Input {
         let config = pick_config(device.default_input_config()?, device.supported_input_configs()?);
         let (format, config) = (config.sample_format(), stream_config(config, pulse));
         let rate = config.sample_rate;
-        log_device("microfone", device, format, rate);
+        log_device("microphone", device, format, rate);
         let (samples_in, samples) = HeapRb::new(rate as usize).split();
         let broken = Arc::new(AtomicBool::new(false));
         let stream = match format {
             SampleFormat::F32 => input_stream::<f32>(device, config, samples_in, broken.clone()),
             SampleFormat::I16 => input_stream::<i16>(device, config, samples_in, broken.clone()),
             SampleFormat::I32 => input_stream::<i32>(device, config, samples_in, broken.clone()),
-            other => bail!("formato {other} não suportado"),
+            other => bail!("unsupported format {other}"),
         }?;
         stream.play()?;
         let resampler = Resampler::new(rate, SAMPLE_RATE);
@@ -619,7 +619,7 @@ struct Output {
     samples: HeapProd<f32>,
     resampler: Resampler,
     rate: usize,
-    /// Maior bloco que a placa já pediu de uma vez.
+    /// Largest block the card has requested at once.
     largest_request: Arc<AtomicUsize>,
     scratch: Vec<f32>,
     device: Option<DeviceId>,
@@ -631,7 +631,7 @@ impl Output {
         let config = pick_config(device.default_output_config()?, device.supported_output_configs()?);
         let (format, config) = (config.sample_format(), stream_config(config, pulse));
         let rate = config.sample_rate;
-        log_device("saída de som", device, format, rate);
+        log_device("sound output", device, format, rate);
         let (samples, samples_out) = HeapRb::new(rate as usize).split();
         let broken = Arc::new(AtomicBool::new(false));
         let largest = Arc::new(AtomicUsize::new(0));
@@ -640,7 +640,7 @@ impl Output {
             SampleFormat::F32 => output_stream::<f32>(device, config, samples_out, l, b),
             SampleFormat::I16 => output_stream::<i16>(device, config, samples_out, l, b),
             SampleFormat::I32 => output_stream::<i32>(device, config, samples_out, l, b),
-            other => bail!("formato {other} não suportado"),
+            other => bail!("unsupported format {other}"),
         }?;
         stream.play()?;
         Ok(Self {
@@ -655,7 +655,7 @@ impl Output {
         })
     }
 
-    /// Mantém na fila um bloco da placa mais 20 ms de folga.
+    /// Keeps one card block plus 20 ms of slack in the queue.
     fn fill(&mut self, mixer: &mut Mixer) {
         let margin = self.rate / 50;
         let target = (self.largest_request.load(Relaxed) + margin).clamp(2 * margin, self.rate / 2);
@@ -667,7 +667,7 @@ impl Output {
     }
 }
 
-/// Prefere 48 kHz, a taxa do Opus, mantendo o formato e os canais padrão da placa.
+/// Prefers 48 kHz, Opus's rate, keeping the card's default format and channels.
 fn pick_config(
     default: SupportedStreamConfig,
     supported: impl Iterator<Item = cpal::SupportedStreamConfigRange>,
@@ -683,7 +683,7 @@ fn pick_config(
         .unwrap_or(default)
 }
 
-/// O PulseAudio, sem um tamanho pedido, usa filas longas demais para uma conversa.
+/// Without a requested size, PulseAudio uses queues too long for a conversation.
 fn stream_config(config: SupportedStreamConfig, pulse: bool) -> StreamConfig {
     let mut config = config.config();
     if pulse {
@@ -695,10 +695,10 @@ fn stream_config(config: SupportedStreamConfig, pulse: bool) -> StreamConfig {
 fn on_error(broken: Arc<AtomicBool>) -> impl FnMut(cpal::Error) + Send + 'static {
     move |e| match e.kind() {
         ErrorKind::Xrun | ErrorKind::RealtimeDenied | ErrorKind::DeviceChanged => {
-            tracing::debug!("placa de som: {e}")
+            tracing::debug!("sound card: {e}")
         }
         _ => {
-            tracing::warn!("placa de som: {e}");
+            tracing::warn!("sound card: {e}");
             broken.store(true, Relaxed);
         }
     }
@@ -769,7 +769,7 @@ mod tests {
         (s.iter().map(|x| x * x).sum::<f32>() / s.len() as f32).sqrt()
     }
 
-    /// Passa amostras pelo mesmo caminho do microfone e devolve os pacotes gerados.
+    /// Runs samples through the same path as the microphone and returns the packets produced.
     fn capture(shared: &AudioShared, samples: Vec<f32>) -> Vec<Bytes> {
         let sent = RefCell::new(Vec::new());
         let mut c = Capture::new().unwrap();
@@ -783,7 +783,7 @@ mod tests {
     }
 
     #[test]
-    fn voz_chega_do_outro_lado() {
+    fn voice_reaches_the_other_side() {
         let shared = AudioShared::default();
         shared.set_gate(0.01);
         let packets = capture(&shared, tone(FRAME_SAMPLES * 20));
@@ -792,7 +792,7 @@ mod tests {
         let mut heard = Vec::new();
         for (n, p) in packets.iter().enumerate() {
             if n != 8 {
-                assert_eq!(mixer.receive(from_speaker(7, p)), Some(7)); // um pacote se perde
+                assert_eq!(mixer.receive(from_speaker(7, p)), Some(7)); // one packet is lost
             }
             heard.extend(mixer.next_frame());
         }
@@ -801,7 +801,7 @@ mod tests {
     }
 
     #[test]
-    fn silencio_e_mudo_nao_transmitem() {
+    fn silence_and_mute_do_not_transmit() {
         let shared = AudioShared::default();
         shared.set_gate(0.01);
         assert!(capture(&shared, vec![0.0; FRAME_SAMPLES * 5]).is_empty());
@@ -810,7 +810,7 @@ mod tests {
     }
 
     #[test]
-    fn ouvir_minha_voz_respeita_o_corte() {
+    fn hear_myself_respects_the_gate() {
         let shared = AudioShared::default();
         shared.set_gate(0.01);
         shared.hear_myself.store(true, Relaxed);
@@ -827,7 +827,7 @@ mod tests {
     }
 
     #[test]
-    fn som_de_teste_toca_e_acaba() {
+    fn test_sound_plays_and_ends() {
         let mut mixer = Mixer { chime: Some(0), ..Default::default() };
         assert!(rms(&mixer.next_frame()) > 0.05);
         (0..60).for_each(|_| _ = mixer.next_frame());
@@ -835,11 +835,11 @@ mod tests {
     }
 
     #[test]
-    fn mistura_varias_pessoas_e_ignora_lixo() {
+    fn mixes_several_people_and_ignores_garbage() {
         let shared = AudioShared::default();
         let packets = capture(&shared, tone(FRAME_SAMPLES * 5));
         let mut mixer = Mixer::default();
-        assert_eq!(mixer.receive(Bytes::from_static(b"curto")), None);
+        assert_eq!(mixer.receive(Bytes::from_static(b"short")), None);
         for p in &packets {
             mixer.receive(from_speaker(1, p));
             mixer.receive(from_speaker(2, p));
@@ -850,7 +850,7 @@ mod tests {
     }
 
     #[test]
-    fn reamostra_na_proporcao_certa() {
+    fn resamples_at_the_right_ratio() {
         let mut out = Vec::new();
         let mut r = Resampler::new(44_100, 48_000);
         tone(44_100).chunks(333).for_each(|c| r.process(c, &mut out));

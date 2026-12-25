@@ -1,5 +1,5 @@
 #!/bin/sh
-# Volumes costumam nascer do root: acerta o dono e só então larga os privilégios.
+# Volumes are usually created owned by root: fix the owner and only then drop privileges.
 set -e
 if [ "$(id -u)" = 0 ]; then
     chown -R vozerio:vozerio /data

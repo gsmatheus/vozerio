@@ -1,6 +1,6 @@
-//! Estado do app e caminho entre as telas. O desenho de cada uma fica em `screens`.
+//! The app's state and the path between screens. Each screen is drawn in `screens`.
 
-use crate::{shape, theme::*, widgets};
+use crate::{i18n, shape, theme::*, widgets};
 use eframe::egui::{
     self, CentralPanel, CornerRadius, Frame, Id, Key, Modifiers, Order, PointerButton, Rect, Ui, UiBuilder, Visuals,
     pos2, vec2,
@@ -11,17 +11,17 @@ use std::{
     time::{Duration, Instant},
 };
 use vozerio_client_core::{
-    Client, Profile, Status, View,
+    Client, Notice, Profile, Status, View,
     audio::{DeviceList, Engine, Problem},
 };
 use vozerio_protocol::{
     ClientMsg, GroupId, GroupInfo, Participant, ServerColor, ServerId, ServerInfo, SpeakerId, UserId, clean_name,
 };
 
-/// O medidor do microfone e a linha de corte usam a mesma escala.
+/// The microphone meter and the cut-off mark use the same scale.
 pub const LEVEL_MAX: f32 = 0.1;
 const TOAST_FOR: Duration = Duration::from_secs(6);
-/// Duração da dissolução entre telas.
+/// How long one screen takes to fade into the next.
 const DISSOLVE: f64 = 0.15;
 const HISTORY: usize = 32;
 
@@ -30,6 +30,7 @@ pub enum Confirm {
     DeleteServer(ServerId),
     LeaveServer(ServerId),
     DeleteGroup(ServerId, GroupId),
+    RemoveMember(ServerId, UserId),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -43,7 +44,8 @@ pub enum Screen {
     Confirm(Confirm),
 }
 
-/// O que ocupa a janela: antes de estar conectado, a situação manda; depois, a pessoa.
+/// What fills the window: before being connected the situation decides; after, the person does.
+/// Settings can be opened from anywhere.
 #[derive(Clone, Copy, PartialEq)]
 enum Stage {
     Welcome,
@@ -53,19 +55,21 @@ enum Stage {
     Screen(Screen),
 }
 
+/// The list that is open on the settings screen.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Side {
     Microphone,
     Output,
+    Language,
 }
 
-/// Os três desenhos da janela, pela largura.
+/// The window's three layouts, by width.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Mode {
-    /// Uma coluna.
+    /// One column.
     Narrow,
     Middle,
-    /// A lista fica sempre à vista, do lado esquerdo.
+    /// The list is always in view, on the left.
     Wide,
 }
 
@@ -81,16 +85,16 @@ impl Mode {
     }
 }
 
-/// Onde a tela se desenha.
+/// Where a screen draws itself.
 #[derive(Clone, Copy)]
 pub struct Layout {
     pub mode: Mode,
-    /// A parte da janela que é da tela; na tela cheia, o que sobra ao lado da lista.
+    /// The part of the window that belongs to the screen; on a wide window, what is left beside the list.
     pub pane: Rect,
 }
 
 pub struct App {
-    /// A janela não saiu transparente (DirectX no Windows).
+    /// The window did not come out transparent (DirectX on Windows).
     pub opaque: bool,
     pub profile: Profile,
     pub client: Client,
@@ -100,7 +104,7 @@ pub struct App {
     mode: Mode,
     stage: Option<Stage>,
     changed_at: f64,
-    /// A tela acabou de abrir: o primeiro campo recebe o cursor.
+    /// The screen has just opened: its first field takes the cursor.
     pub opened: bool,
     pub name: String,
     pub editing_name: bool,
@@ -108,15 +112,17 @@ pub struct App {
     pub server_name: String,
     pub invite: String,
     pub group_name: String,
-    /// Recado embaixo do campo do convite.
+    /// Message under the invite field.
     pub invite_error: Option<String>,
     joining: bool,
     pub copied_at: Option<Instant>,
-    toast: Option<(String, Instant)>,
+    pub toast: Option<(String, Instant)>,
+    /// A removal asked for and not yet confirmed by the server.
+    pub removing: Option<(ServerId, UserId)>,
     last_group: Option<GroupId>,
-    /// Servidores que já existiam ao pedir um novo; o que aparecer a mais é o novo.
+    /// The servers that existed when a new one was asked for; whichever shows up besides them is it.
     before: Option<BTreeSet<ServerId>>,
-    /// Quando cada pessoa apareceu na conversa, para ela surgir crescendo.
+    /// When each person showed up in the call, so they can grow into place.
     pub born: HashMap<SpeakerId, f64>,
     pub preview: Option<Engine>,
     pub devices: DeviceList,
@@ -131,6 +137,7 @@ pub struct App {
 impl App {
     pub fn new(ctx: &egui::Context, profile: Profile, client: Client) -> Self {
         let settings = &profile.settings;
+        i18n::set(settings.language);
         install(ctx, settings.dark);
         client.audio.set_gate(settings.gate);
         client.audio.choose_devices(settings.microphone.clone(), settings.speaker.clone());
@@ -156,6 +163,7 @@ impl App {
             joining: false,
             copied_at: None,
             toast: None,
+            removing: None,
             last_group: None,
             before: None,
             born: HashMap::new(),
@@ -172,7 +180,7 @@ impl App {
         if crate::demo::load(ctx, &mut app) {
             return app;
         }
-        // Quem já entrou uma vez volta direto.
+        // Whoever has been in before goes straight back.
         if !app.profile.settings.name.is_empty() {
             app.connect();
         }
@@ -186,7 +194,7 @@ impl App {
 
     pub fn save(&mut self) {
         if let Err(e) = self.profile.save() {
-            self.toast(format!("Não foi possível salvar as preferências: {e:#}"));
+            self.toast(i18n::fill(&i18n::t().save_failed, &[("error", &format!("{e:#}"))]));
         }
     }
 
@@ -194,14 +202,14 @@ impl App {
         self.toast = Some((text.into(), Instant::now()));
     }
 
-    // ---------- Caminho entre as telas ----------
+    // ---------- Path between screens ----------
 
     pub fn go(&mut self, screen: Screen) {
         if screen == self.screen {
             return;
         }
-        // Perguntas e formulários de uma vez só não entram no histórico.
-        if !matches!(self.screen, Screen::Confirm(_) | Screen::NewGroup(_)) {
+        // Questions and one-off forms stay out of the history, except to come back from the settings.
+        if screen == Screen::Settings || !matches!(self.screen, Screen::Confirm(_) | Screen::NewGroup(_)) {
             self.back.push(self.screen);
             if self.back.len() > HISTORY {
                 self.back.remove(0);
@@ -211,13 +219,13 @@ impl App {
         self.switch(screen);
     }
 
-    /// Começa o histórico de um ponto dado, para as telas de demonstração.
+    /// Starts the history at a given point, for the demo screens.
     #[cfg(feature = "demo")]
     pub fn jump(&mut self, screen: Screen, back: &[Screen], forward: &[Screen]) {
         self.screen = screen;
         self.back = back.to_vec();
         self.forward = forward.to_vec();
-        // A conversa da demonstração já está em andamento.
+        // The demo call is already going on.
         self.last_group = self.demo.as_ref().and_then(|d| d.view.snapshot.current_group);
     }
 
@@ -228,15 +236,21 @@ impl App {
         }
         self.menu = None;
         self.editing_name = false;
-        self.server_name.clear();
-        self.invite.clear();
-        self.invite_error = None;
-        self.group_name.clear();
-        self.name = self.profile.settings.name.clone();
+        // What was being typed survives a visit to the settings.
+        if screen != Screen::Settings && self.screen != Screen::Settings {
+            self.server_name.clear();
+            self.invite.clear();
+            self.invite_error = None;
+            self.group_name.clear();
+        }
+        // Before the first name is saved, what was being typed on the welcome screen stays.
+        if !self.profile.settings.name.is_empty() {
+            self.name = self.profile.settings.name.clone();
+        }
         self.screen = screen;
     }
 
-    /// O que a tela mostra de fato: na tela cheia, o início de quem está em conversa é a conversa.
+    /// What the screen really shows: on a wide window, the home of someone in a call is the call.
     fn shown(&self, screen: Screen, view: &View) -> Screen {
         match screen {
             Screen::Home if self.mode == Mode::Wide && view.snapshot.current_group.is_some() => Screen::Call,
@@ -245,12 +259,15 @@ impl App {
     }
 
     fn exists(&self, screen: Screen, view: &View) -> bool {
-        let has = |id| view.snapshot.servers.iter().any(|s| s.id == id);
+        let server = |id| view.snapshot.servers.iter().find(|s| s.id == id);
         match screen {
             Screen::Call => view.snapshot.current_group.is_some(),
-            Screen::Server(id) | Screen::NewGroup(id) => has(id),
-            Screen::Confirm(Confirm::DeleteServer(id) | Confirm::LeaveServer(id)) => has(id),
-            Screen::Confirm(Confirm::DeleteGroup(id, _)) => has(id),
+            Screen::Server(id) | Screen::NewGroup(id) => server(id).is_some(),
+            Screen::Confirm(Confirm::DeleteServer(id) | Confirm::LeaveServer(id)) => server(id).is_some(),
+            Screen::Confirm(Confirm::DeleteGroup(id, _)) => server(id).is_some(),
+            Screen::Confirm(Confirm::RemoveMember(id, user)) => {
+                server(id).is_some_and(|s| s.members.iter().any(|m| m.user == user))
+            }
             _ => true,
         }
     }
@@ -261,7 +278,8 @@ impl App {
 
     fn arrows(&self, view: &View) -> (bool, bool) {
         let any = |list: &[Screen]| list.iter().any(|s| self.leads_somewhere(*s, view));
-        (any(&self.back), any(&self.forward))
+        // Settings can always be left, even when nothing in the history exists any more.
+        (self.screen == Screen::Settings || any(&self.back), any(&self.forward))
     }
 
     fn go_back(&mut self, view: &View) {
@@ -271,6 +289,9 @@ impl App {
                 self.switch(screen);
                 return;
             }
+        }
+        if self.screen == Screen::Settings {
+            self.switch(Screen::Home);
         }
     }
 
@@ -284,9 +305,9 @@ impl App {
         }
     }
 
-    // ---------- Pedidos ao servidor ----------
+    // ---------- Requests to the server ----------
 
-    /// Pede um servidor novo e guarda os atuais, para abrir o novo quando ele chegar.
+    /// Asks for a new server and keeps the current ones, to open the new one when it arrives.
     fn request_server(&mut self, view: &View, msg: ClientMsg) {
         self.before = Some(view.snapshot.servers.iter().map(|s| s.id).collect());
         self.client.send(msg);
@@ -296,36 +317,36 @@ impl App {
         match clean_name(&self.server_name) {
             Ok(name) => {
                 self.joining = false;
-                // O desenho não usa cor de servidor, mas o protocolo pede uma.
+                // The design has no server colours, but the protocol asks for one.
                 self.request_server(view, ClientMsg::CreateServer { name, color: ServerColor::default() });
             }
-            Err(e) => self.toast(e.to_string()),
+            Err(e) => self.toast(i18n::refusal(e)),
         }
     }
 
     pub fn join_server(&mut self, view: &View) {
         if self.invite.trim().is_empty() {
-            self.invite_error = Some("Cole o código do convite.".into());
+            self.invite_error = Some(i18n::t().paste_code.clone());
             return;
         }
         let before = view.snapshot.servers.iter().map(|s| s.id).collect();
         match self.client.join(&self.invite) {
             Ok(code) => {
                 self.invite_error = None;
-                // Quem já é membro só precisava do convite completo: o servidor não muda nada.
+                // Members only needed the full invite: nothing changes on the server.
                 if let Some(server) = view.snapshot.servers.iter().find(|s| s.invite == code) {
-                    self.toast("Convite guardado.");
+                    self.toast(i18n::t().invite_saved.clone());
                     self.go(Screen::Server(server.id));
                 } else {
                     self.joining = true;
                     self.before = Some(before);
                 }
             }
-            Err(e) => self.invite_error = Some(e),
+            Err(e) => self.invite_error = Some(i18n::join_error(e)),
         }
     }
 
-    /// Guarda o nome digitado. Devolve `false` se ele não servir.
+    /// Saves the name that was typed. Returns `false` if it will not do.
     pub fn save_name(&mut self) -> bool {
         match clean_name(&self.name) {
             Ok(name) => {
@@ -335,13 +356,13 @@ impl App {
                 true
             }
             Err(e) => {
-                self.toast(e.to_string());
+                self.toast(i18n::refusal(e));
                 false
             }
         }
     }
 
-    /// Entra em um grupo ou, se já estiver nele, volta para a conversa.
+    /// Joins a group or, if already in it, goes back to the call.
     pub fn enter(&mut self, view: &View, group: GroupId) {
         if view.snapshot.current_group == Some(group) {
             self.go(Screen::Call);
@@ -359,7 +380,7 @@ impl App {
         self.client.set_muted(!self.client.audio.muted.load(Relaxed));
     }
 
-    /// Troca de tela quando o servidor confirma algo que a pessoa pediu.
+    /// Changes screen when the server confirms something the person asked for.
     fn follow(&mut self, view: &View) {
         let group = view.snapshot.current_group;
         if group != self.last_group && view.status == Status::Online {
@@ -388,18 +409,28 @@ impl App {
             self.save();
         }
         if let Some(notice) = &view.notice {
+            let text = i18n::notice(notice);
             if self.joining && self.before.is_some() && self.invite_field_open(view) {
-                // O erro do convite fica embaixo do campo, sem apagar o que foi digitado.
-                self.invite_error = Some(if notice.starts_with("Convite") {
-                    "Esse convite não existe. Confira o código.".into()
-                } else {
-                    notice.clone()
-                });
+                // An invite error goes under the field, without erasing what was typed.
+                self.invite_error = Some(text);
             } else {
-                self.toast(notice.clone());
+                self.toast(text);
             }
             self.before = None;
+            // The owner's own call ending is part of a removal; anything else means it did not happen.
+            if *notice != Notice::InviteChanged {
+                self.removing = None;
+            }
             self.client.clear_notice();
+        }
+        if view.status != Status::Online {
+            self.removing = None;
+        }
+        if let Some((id, user)) = self.removing
+            && view.snapshot.servers.iter().any(|s| s.id == id && s.members.iter().all(|m| m.user != user))
+        {
+            self.removing = None;
+            self.toast(i18n::t().invite_replaced.clone());
         }
     }
 
@@ -409,11 +440,12 @@ impl App {
 
     fn stage(&self, view: &View) -> Stage {
         match &view.status {
+            _ if self.screen == Screen::Settings => Stage::Screen(Screen::Settings),
             _ if self.profile.settings.name.is_empty() => Stage::Welcome,
             Status::Offline | Status::Connecting | Status::Failed(_) => Stage::Address,
             Status::ServerChanged { .. } => Stage::Changed,
             Status::Reconnecting { .. } => Stage::Reconnecting,
-            // Sem servidor nenhum, o começo é criar ou entrar em um.
+            // With no server at all, the start is to create or join one.
             Status::Online if view.snapshot.servers.is_empty() && self.screen == Screen::Home => {
                 Stage::Screen(Screen::CreateOrJoin)
             }
@@ -439,7 +471,10 @@ impl App {
         }
         if back || escape {
             match self.screen {
-                Screen::NewGroup(id) | Screen::Confirm(Confirm::LeaveServer(id) | Confirm::DeleteServer(id)) => {
+                Screen::NewGroup(id)
+                | Screen::Confirm(
+                    Confirm::LeaveServer(id) | Confirm::DeleteServer(id) | Confirm::RemoveMember(id, _),
+                ) => {
                     self.switch(Screen::Server(id));
                 }
                 Screen::Confirm(Confirm::DeleteGroup(..)) => self.switch(Screen::Home),
@@ -463,8 +498,8 @@ impl App {
         let size = galley.size() + vec2(20.0 + 48.0, 20.0);
         let rect = Rect::from_min_size(pos2(full.center().x - size.x / 2.0, full.top() + BAR + 8.0), size);
         let mut closed = false;
-        egui::Area::new(Id::unique("aviso")).order(Order::Foreground).fixed_pos(rect.min).show(ui.ctx(), |ui| {
-            let response = widgets::clickable(ui, rect, "fechar aviso", "Fechar aviso");
+        egui::Area::new(Id::unique("toast")).order(Order::Foreground).fixed_pos(rect.min).show(ui.ctx(), |ui| {
+            let response = widgets::clickable(ui, rect, "close notice", &i18n::t().close_notice);
             ui.painter().rect_filled(rect, CornerRadius::same(14), p.ink);
             ui.painter().galley(rect.min + vec2(20.0, 10.0), galley, p.paper);
             Icon::Close.paint(ui, pos2(rect.right() - 24.0, rect.center().y), 16.0, p.paper);
@@ -475,7 +510,7 @@ impl App {
         }
     }
 
-    // ---------- Consultas usadas pelas telas ----------
+    // ---------- What the screens ask ----------
 
     fn view(&self) -> View {
         #[cfg(feature = "demo")]
@@ -509,12 +544,12 @@ impl App {
         self.client.audio.mic_problem()
     }
 
-    /// Ninguém ouve a própria pessoa.
+    /// Nobody hears this person.
     pub fn closed(&self) -> bool {
         self.client.audio.muted.load(Relaxed) || self.mic_problem().is_some()
     }
 
-    /// O volume do próprio microfone, de 0 a 1.
+    /// The volume of the person's own microphone, from 0 to 1.
     pub fn level(&self) -> f32 {
         #[cfg(feature = "demo")]
         if let Some(demo) = &self.demo {
@@ -523,11 +558,11 @@ impl App {
         meter(self.client.audio.level())
     }
 
-    /// Como a própria forma aparece agora.
+    /// How the person's own shape looks right now.
     pub fn own_voice(&self, view: &View) -> shape::Voice {
         let in_call = view.snapshot.current_group.is_some();
         let closed = in_call && self.closed();
-        // Nos ajustes, a forma reage à voz mesmo fora de uma conversa.
+        // In settings the shape reacts to the voice even outside a call.
         #[cfg_attr(not(feature = "demo"), expect(unused_mut))]
         let mut speaking = if in_call {
             self.client.audio.is_transmitting()
@@ -542,7 +577,7 @@ impl App {
         shape::Voice { closed, speaking: speaking && !closed, level }
     }
 
-    /// Como a forma de alguém aparece numa conversa ou numa lista.
+    /// How someone's shape looks in a call or in a list.
     pub fn voice(&self, view: &View, p: &Participant) -> shape::Voice {
         if p.speaker == view.speaker {
             return self.own_voice(view);
@@ -553,12 +588,12 @@ impl App {
         if cfg!(feature = "demo") {
             speaking |= view.speaking.contains(&p.speaker);
         }
-        // Só quem está no mesmo grupo tem o som por aqui; para os outros, o vaivém do desenho.
+        // Only those in the same group are heard here; the others get the design's back and forth.
         let level = audio.voice_level(p.speaker).filter(|_| here).map(meter);
         shape::Voice { closed: p.muted, speaking: speaking && !p.muted, level }
     }
 
-    // ---------- Quadro ----------
+    // ---------- Frame ----------
 
     fn window(&mut self, ui: &mut Ui, view: &View) {
         let full = ui.max_rect();
@@ -575,7 +610,6 @@ impl App {
             self.keys(ui, view);
         }
         let stage = self.stage(view);
-        let online = matches!(stage, Stage::Screen(_));
         let shown = match stage {
             Stage::Screen(screen) => Stage::Screen(self.shown(screen, view)),
             other => other,
@@ -586,7 +620,7 @@ impl App {
             self.changed_at = now;
             self.stage = Some(shown);
         }
-        // As capturas da demonstração não podem pegar a dissolução no meio.
+        // Demo captures must not catch the fade halfway.
         let fade = if cfg!(feature = "demo") {
             1.0
         } else {
@@ -596,7 +630,9 @@ impl App {
             ui.ctx().request_repaint();
         }
 
-        let wide = self.mode == Mode::Wide && online;
+        // Settings can be open before there is any server to list.
+        let online = view.status == Status::Online && !self.profile.settings.name.is_empty();
+        let wide = self.mode == Mode::Wide && online && matches!(stage, Stage::Screen(_));
         let mut pane = full;
         if wide {
             pane.min.x += crate::screens::SIDE;
@@ -604,7 +640,7 @@ impl App {
             self.side_list(ui, view, list, radius);
         }
         let layout = Layout { mode: self.mode, pane };
-        ui.scope_builder(UiBuilder::new().id_salt("tela").max_rect(pane), |ui| {
+        ui.scope_builder(UiBuilder::new().id_salt("screen").max_rect(pane), |ui| {
             ui.set_opacity(fade);
             match shown {
                 Stage::Welcome => self.welcome(ui, layout),
@@ -623,13 +659,16 @@ impl App {
         });
 
         let bar = widgets::Bar {
-            arrows: (stage != Stage::Welcome).then(|| if online { self.arrows(view) } else { (false, false) }),
+            arrows: (stage != Stage::Welcome)
+                .then(|| if matches!(stage, Stage::Screen(_)) { self.arrows(view) } else { (false, false) }),
             mini: shown == Stage::Screen(Screen::Call),
+            settings: shown != Stage::Screen(Screen::Settings),
         };
         match widgets::window_bar(ui, full, bar) {
             Some(widgets::BarAction::Back) => self.go_back(view),
             Some(widgets::BarAction::Forward) => self.go_forward(view),
             Some(widgets::BarAction::Mini) => self.enter_mini(ui.ctx()),
+            Some(widgets::BarAction::Settings) => self.go(Screen::Settings),
             None => {}
         }
         self.show_toast(ui);
@@ -637,7 +676,7 @@ impl App {
     }
 
     fn keep_painting(&self, ui: &Ui, view: &View) {
-        // Falar não muda nada na rede; é preciso olhar o som de tempos em tempos.
+        // Talking changes nothing on the network; the sound has to be looked at now and then.
         let listening = view.snapshot.current_group.is_some() || self.screen == Screen::Settings;
         if listening {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
@@ -648,9 +687,9 @@ impl App {
 }
 
 impl eframe::App for App {
-    /// A janela é transparente para os cantos poderem ser redondos.
+    /// The window is transparent so the corners can be round.
     fn clear_color(&self, visuals: &Visuals) -> [f32; 4] {
-        // Sem transparência, os cantos levam a cor do fundo em vez de ficarem pretos.
+        // Without transparency the corners take the background colour instead of turning black.
         if !self.opaque {
             return [0.0; 4];
         }
@@ -660,11 +699,11 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         static SHOWN: Once = Once::new();
-        SHOWN.call_once(|| tracing::info!("primeira tela desenhada"));
+        SHOWN.call_once(|| tracing::info!("first screen drawn"));
         let view = self.view();
         self.follow(&view);
         CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
-            // Posições fixas: cada tela decide onde fica cada coisa.
+            // Fixed positions: each screen decides where everything goes.
             ui.scope_builder(UiBuilder::new().max_rect(ui.max_rect()), |ui| {
                 if self.mini.is_some() && view.snapshot.current_group.is_some() {
                     self.mini_window(ui, &view);
@@ -678,18 +717,18 @@ impl eframe::App for App {
     }
 }
 
-/// O volume da placa de som numa escala de 0 a 1 que parece justa ao ouvido.
+/// The sound card's volume on a 0 to 1 scale that sounds fair to the ear.
 pub fn meter(level: f32) -> f32 {
     (level / LEVEL_MAX).sqrt().min(1.0)
 }
 
-/// Servidor e grupo da conversa em andamento.
+/// Server and group of the call that is going on.
 pub fn current(view: &View) -> Option<(&ServerInfo, &GroupInfo)> {
     let id = view.snapshot.current_group?;
     view.snapshot.servers.iter().find_map(|s| Some((s, s.groups.iter().find(|g| g.id == id)?)))
 }
 
-/// Código do convite em duas partes, para ditar em voz alta.
+/// The invite code in two halves, to be read out loud.
 pub fn spaced(invite: &str) -> String {
     match invite.split_at_checked(invite.len().div_ceil(2)) {
         Some((a, b)) if !b.is_empty() => format!("{a} {b}"),
@@ -697,23 +736,20 @@ pub fn spaced(invite: &str) -> String {
     }
 }
 
-pub fn count_people(n: usize) -> String {
-    if n == 1 { "1 pessoa".into() } else { format!("{n} pessoas") }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn textos_da_tela() {
+    fn screen_texts() {
         assert_eq!(spaced("K7QF2MXR9T"), "K7QF2 MXR9T");
-        assert_eq!(count_people(1), "1 pessoa");
-        assert_eq!(count_people(7), "7 pessoas");
+        assert_eq!(i18n::count_people(1), "1 person");
+        assert_eq!(i18n::count_people(7), "7 people");
+        assert_eq!(i18n::count_people(0), "no one");
     }
 
     #[test]
-    fn larguras_da_janela() {
+    fn window_widths() {
         assert!(Mode::of(400.0) == Mode::Narrow);
         assert!(Mode::of(960.0) == Mode::Middle);
         assert!(Mode::of(1440.0) == Mode::Wide);

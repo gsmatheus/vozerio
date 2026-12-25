@@ -1,23 +1,23 @@
 #!/usr/bin/env bash
-# Lança uma versão: ./release.sh 0.0.2
+# Cuts a release: ./release.sh 0.0.3
 set -euo pipefail
 cd "$(dirname "$0")"
 
-versao=${1:-}
-[[ $versao =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Uso: ./release.sh X.Y.Z" >&2; exit 1; }
-[[ $(git branch --show-current) == main ]] || { echo "Vá para a branch main antes." >&2; exit 1; }
-git diff --quiet HEAD || { echo "Há mudanças sem commit. Faça o commit antes." >&2; exit 1; }
+version=${1:-}
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Usage: ./release.sh X.Y.Z" >&2; exit 1; }
+[[ $(git branch --show-current) == main ]] || { echo "Switch to the main branch first." >&2; exit 1; }
+git diff --quiet HEAD || { echo "There are uncommitted changes. Commit them first." >&2; exit 1; }
 git fetch --quiet --tags origin
-if git rev-parse -q --verify "refs/tags/v$versao" >/dev/null; then
-    echo "A versão $versao já existe." >&2
+if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+    echo "Version $version already exists." >&2
     exit 1
 fi
 
-sed -i "0,/^version = \".*\"/s//version = \"$versao\"/" Cargo.toml
+sed -i "0,/^version = \".*\"/s//version = \"$version\"/" Cargo.toml
 cargo update --workspace --quiet
 if ! git diff --quiet; then
-    git commit --quiet -m "Versão $versao" Cargo.toml Cargo.lock
+    git commit --quiet -m "Release $version" Cargo.toml Cargo.lock
 fi
-git tag -a "v$versao" -m "Vozerio $versao"
-git push --atomic origin main "v$versao"
-echo "Versão $versao a caminho. Acompanhe na aba Actions do GitHub."
+git tag -a "v$version" -m "Vozerio $version"
+git push --atomic origin main "v$version"
+echo "Version $version is on its way. Follow it in the GitHub Actions tab."

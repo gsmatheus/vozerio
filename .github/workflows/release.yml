@@ -1,4 +1,4 @@
-# Uma tag vX.Y.Z gera os binários, a imagem do servidor e a release, e atualiza o EasyPanel.
+# A vX.Y.Z tag builds the binaries, the server image and the release, and updates EasyPanel.
 name: Release
 
 on:
@@ -12,33 +12,33 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  versao:
+  version:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: A tag bate com o Cargo.toml?
+      - name: Does the tag match Cargo.toml?
         run: |
-          versao=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          if [ "v$versao" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::A tag é $GITHUB_REF_NAME, mas o Cargo.toml diz $versao. Use ./release.sh."
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml says $version. Use ./release.sh."
             exit 1
           fi
 
-  testes:
-    needs: versao
+  tests:
+    needs: version
     uses: ./.github/workflows/ci.yml
 
-  binarios:
-    needs: versao
+  binaries:
+    needs: version
     strategy:
       matrix:
         include:
-          # Ubuntu mais antigo disponível, para rodar também em sistemas mais velhos.
+          # Oldest Ubuntu available, so it also runs on older systems.
           - os: ubuntu-22.04
-            alvo: linux-x86_64
+            target: linux-x86_64
           - os: windows-latest
-            alvo: windows-x86_64
-            # Dispensa instalar o Visual C++ Redistributable.
+            target: windows-x86_64
+            # Removes the need to install the Visual C++ Redistributable.
             rustflags: -C target-feature=+crt-static
     runs-on: ${{ matrix.os }}
     env:
@@ -52,25 +52,25 @@ jobs:
       - run: cargo build --release --locked -p vozerio -p vozerio-server
       - if: runner.os == 'Linux'
         run: |
-          for nome in vozerio vozerio-server; do
-            tar -czf "$nome-$GITHUB_REF_NAME-${{ matrix.alvo }}.tar.gz" -C target/release "$nome"
+          for name in vozerio vozerio-server; do
+            tar -czf "$name-$GITHUB_REF_NAME-${{ matrix.target }}.tar.gz" -C target/release "$name"
           done
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          foreach ($nome in "vozerio", "vozerio-server") {
-            Compress-Archive "target/release/$nome.exe" "$nome-$env:GITHUB_REF_NAME-${{ matrix.alvo }}.zip"
+          foreach ($name in "vozerio", "vozerio-server") {
+            Compress-Archive "target/release/$name.exe" "$name-$env:GITHUB_REF_NAME-${{ matrix.target }}.zip"
           }
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.alvo }}
+          name: ${{ matrix.target }}
           path: |
             *.tar.gz
             *.zip
           if-no-files-found: error
 
-  imagem:
-    needs: [testes, binarios]
+  image:
+    needs: [tests, binaries]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -87,7 +87,7 @@ jobs:
         id: meta
         with:
           images: ghcr.io/${{ github.repository_owner }}/vozerio-server
-          # Publica X.Y.Z e latest.
+          # Publishes X.Y.Z and latest.
           tags: type=semver,pattern={{version}}
       - uses: docker/build-push-action@v7
         with:
@@ -97,18 +97,18 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
 
   release:
-    needs: imagem
+    needs: image
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v8
         with:
-          path: arquivos
-          # Só os binários: o job da imagem Docker também deixa um artefato.
+          path: dist
+          # Binaries only: the Docker image job leaves an artifact too.
           pattern: '*-x86_64'
           merge-multiple: true
-      - run: gh release create "$GITHUB_REF_NAME" arquivos/* --verify-tag --title "Vozerio $GITHUB_REF_NAME" --generate-notes
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "Vozerio $GITHUB_REF_NAME" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -121,7 +121,7 @@ jobs:
           URL: ${{ secrets.EASYPANEL_DEPLOY_URL }}
         run: |
           if [ -z "$URL" ]; then
-            echo "::notice::Sem o segredo EASYPANEL_DEPLOY_URL: o servidor não foi atualizado sozinho."
+            echo "::notice::No EASYPANEL_DEPLOY_URL secret: the server was not updated automatically."
             exit 0
           fi
           curl -fsS --retry 3 --max-time 60 -X POST -o /dev/null "$URL"

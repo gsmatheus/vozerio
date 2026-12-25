@@ -1,4 +1,4 @@
-//! Tudo do app que não é tela: identidade, conexão com o servidor e áudio.
+//! Everything in the app that is not the screen: identity, server connection and sound.
 
 pub mod audio;
 pub mod client;
@@ -9,6 +9,7 @@ pub mod jitter;
 pub mod net;
 pub mod profile;
 
-pub use client::{Client, Status, View};
+pub use client::{Client, JoinError, Notice, Status, View};
 pub use invite::Invite;
-pub use profile::Profile;
+pub use net::Failure;
+pub use profile::{Language, Profile};
