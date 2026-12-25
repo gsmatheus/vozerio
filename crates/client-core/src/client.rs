@@ -85,6 +85,7 @@ impl Client {
     }
 
     pub fn connect(&self, server: &str, name: &str, known: Option<String>) {
+        tracing::info!("conectando a {server}");
         self.command(Command::Connect(Target { server: server.into(), name: name.into(), known }));
     }
 
@@ -192,6 +193,7 @@ impl Worker {
             };
             match result {
                 Ok(link) => {
+                    tracing::info!("conectado ao servidor");
                     was_online = true;
                     wait = Duration::from_secs(1);
                     target.known = Some(link.fingerprint.clone());
@@ -204,10 +206,19 @@ impl Worker {
                         end => return Ok(end),
                     }
                 }
-                Err(ConnectError::Fatal(reason)) => return Err(Status::Failed(reason)),
-                Err(ConnectError::Changed { known, seen }) => return Err(Status::ServerChanged { known, seen }),
+                Err(ConnectError::Fatal(reason)) => {
+                    tracing::warn!("sem conexão: {reason}");
+                    return Err(Status::Failed(reason));
+                }
+                Err(ConnectError::Changed { known, seen }) => {
+                    tracing::warn!("o servidor não é o mesmo da última vez");
+                    return Err(Status::ServerChanged { known, seen });
+                }
                 // Na primeira vez, um endereço errado deve aparecer logo em vez de ficar tentando.
-                Err(ConnectError::Retry(reason)) if !was_online => return Err(Status::Failed(reason)),
+                Err(ConnectError::Retry(reason)) if !was_online => {
+                    tracing::warn!("sem conexão: {reason}");
+                    return Err(Status::Failed(reason));
+                }
                 Err(ConnectError::Retry(reason)) => tracing::debug!("reconectando: {reason}"),
             }
             self.update(|v| {

@@ -539,6 +539,11 @@ fn problem_of<T>(opened: Result<T>, slot: &mut Option<T>) -> Option<Problem> {
     }
 }
 
+fn log_device(what: &str, device: &cpal::Device, format: SampleFormat, rate: u32) {
+    let name = device.description().map(|d| d.name().to_owned()).unwrap_or_default();
+    tracing::info!("abrindo {what}: {name} ({format}, {rate} Hz)");
+}
+
 struct Input {
     _stream: Stream,
     samples: HeapCons<f32>,
@@ -552,6 +557,7 @@ impl Input {
         let config = pick_config(device.default_input_config()?, device.supported_input_configs()?);
         let (format, config) = (config.sample_format(), stream_config(config, pulse));
         let rate = config.sample_rate;
+        log_device("microfone", device, format, rate);
         let (samples_in, samples) = HeapRb::new(rate as usize).split();
         let broken = Arc::new(AtomicBool::new(false));
         let stream = match format {
@@ -594,6 +600,7 @@ impl Output {
         let config = pick_config(device.default_output_config()?, device.supported_output_configs()?);
         let (format, config) = (config.sample_format(), stream_config(config, pulse));
         let rate = config.sample_rate;
+        log_device("saída de som", device, format, rate);
         let (samples, samples_out) = HeapRb::new(rate as usize).split();
         let broken = Arc::new(AtomicBool::new(false));
         let largest = Arc::new(AtomicUsize::new(0));

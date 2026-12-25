@@ -7,6 +7,7 @@ edition.workspace = true
 vozerio-client-core.workspace = true
 vozerio-protocol.workspace = true
 anyhow.workspace = true
+tracing.workspace = true
 tracing-subscriber.workspace = true
 # OpenGL (glow) em vez do padrão (wgpu): só com ele a janela fica transparente no X11, para os cantos
 # redondos e a janela mini.
@@ -23,6 +24,16 @@ eframe = { version = "0.38", default-features = false, features = [
 # Sem os padrões do eframe, o winit precisa dos dele de volta (Wayland carregado só na hora).
 winit = "0.30"
 egui_extras = { version = "0.38", default-features = false, features = ["svg"] }
+
+# No Windows há um segundo caminho, DirectX (wgpu), para máquinas sem OpenGL 2.
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["wgpu"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [features]
 # Telas com os dados do Figma, para comparar o app com o desenho.

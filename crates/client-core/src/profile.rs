@@ -49,11 +49,15 @@ pub struct Profile {
 impl Profile {
     /// Usa `VOZERIO_HOME`, se definida, ou a pasta de configuração do sistema.
     pub fn load_default() -> Result<Self> {
-        let dir = match std::env::var_os("VOZERIO_HOME") {
+        Self::load(&Self::default_dir()?)
+    }
+
+    /// Onde ficam a identidade, os ajustes e o registro.
+    pub fn default_dir() -> Result<PathBuf> {
+        Ok(match std::env::var_os("VOZERIO_HOME") {
             Some(dir) => dir.into(),
             None => dirs::config_dir().context("pasta de configuração não encontrada")?.join("vozerio"),
-        };
-        Self::load(&dir)
+        })
     }
 
     pub fn load(dir: &Path) -> Result<Self> {
