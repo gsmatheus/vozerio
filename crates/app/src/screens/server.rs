@@ -1,149 +1,154 @@
-//! Por dentro do servidor: convite, grupos e pessoas.
+//! Por dentro do servidor: convite de um lado, pessoas do outro.
 
-use super::home::{member_look, pulse};
+use super::{column, title_top};
 use crate::{
-    mark::Mark,
+    shape::{self, Voice},
     theme::*,
-    ui::{App, Confirm, Screen, count_people, spaced},
+    ui::{App, Confirm, Layout, Mode, Screen, count_people, spaced},
     widgets::*,
 };
 use eframe::egui::{Id, Rect, ScrollArea, Sense, Ui, UiBuilder, pos2, vec2};
+use std::time::{Duration, Instant};
 use vozerio_client_core::View;
-use vozerio_protocol::{ServerId, ServerInfo, short_id};
+use vozerio_protocol::{Member, ServerId, ServerInfo, UserId};
+
+/// Quanto tempo o botão diz "Copiado".
+const COPIED_FOR: Duration = Duration::from_millis(1600);
+
+/// Uma pessoa na lista: onde ela está e como a forma dela aparece.
+struct Row<'a> {
+    member: &'a Member,
+    status: String,
+    closed: bool,
+}
+
+/// Você primeiro, depois quem está conversando, quem está por aqui e quem saiu.
+fn rows<'a>(server: &'a ServerInfo, me: &UserId) -> Vec<Row<'a>> {
+    let mut rows: Vec<(usize, Row)> = server
+        .members
+        .iter()
+        .map(|member| {
+            let group = server
+                .groups
+                .iter()
+                .enumerate()
+                .find_map(|(i, g)| Some((i, g, g.participants.iter().find(|p| p.user == member.user)?)));
+            let (order, status, closed) = match group {
+                _ if member.user == *me => (0, "Você".to_owned(), group.is_some_and(|(_, _, p)| p.muted)),
+                Some((i, group, p)) => (1 + i, group.name.clone(), p.muted),
+                None if member.online => (usize::MAX - 1, "No ar".to_owned(), false),
+                None => (usize::MAX, "Fora do ar".to_owned(), true),
+            };
+            (order, Row { member, status, closed })
+        })
+        .collect();
+    rows.sort_by_key(|(order, _)| *order);
+    rows.into_iter().map(|(_, row)| row).collect()
+}
 
 impl App {
-    pub fn server_page(&mut self, ui: &mut Ui, view: &View, id: ServerId) {
+    pub fn server_page(&mut self, ui: &mut Ui, layout: Layout, view: &View, id: ServerId) {
         let Some(server) = view.snapshot.servers.iter().find(|s| s.id == id) else { return };
-        let full = ui.max_rect();
-        let origin = full.min;
-        let head = Rect::from_min_size(origin, vec2(full.width(), 330.0));
-        ui.painter().rect_filled(head, 0, color(server.color));
-        if back(ui, "Início") {
-            return self.go(Screen::Home);
+        let p = pal(ui.ctx());
+        let pane = layout.pane;
+        let col = column(layout);
+        let narrow = layout.mode == Mode::Narrow;
+        let bar = self.bottom_call_bar(ui, layout, view);
+        let foot = bar.map_or(pane.bottom() - if narrow { 54.0 } else { 64.0 }, |top| top - 52.0);
+
+        let left = col.left();
+        let top = if narrow { pane.top() + 66.0 } else { title_top(layout) };
+        let width = if narrow { col.width() } else { 270.0 };
+        TITLE.paint(ui, pos2(left, top), &server.name, p.ink, width);
+        // Na janela estreita o bloco do convite fica mais junto.
+        let [people_y, label_y, code_y] = if narrow { [39.0, 79.0, 103.0] } else { [40.0, 88.0, 112.0] };
+        BODY.paint(ui, pos2(left, top + people_y), &count_people(server.members.len()), p.soft, width);
+        SMALL.paint(ui, pos2(left, top + label_y), "Convite", p.soft, width);
+        HEAD.paint(ui, pos2(left, top + code_y), &spaced(&server.invite), p.ink, width);
+
+        let copy_width = button_width(ui, "Copiar convite");
+        let copy_y = top + if narrow { 147.0 } else { 164.0 };
+        let copy = Rect::from_min_size(pos2(left, copy_y), vec2(copy_width, BUTTON));
+        let text = if self.just_copied(ui) { "Copiado" } else { "Copiar convite" };
+        if button_in(ui, copy, text, Kind::Full).clicked() {
+            self.copy_invite(ui, server);
+        }
+        if server.is_owner {
+            let at = if narrow { pos2(left + copy_width + 12.0, copy_y) } else { pos2(left, top + 220.0) };
+            if button(ui, at, "Criar grupo", Kind::Light).clicked() {
+                self.go(Screen::NewGroup(id));
+            }
         }
 
-        let t = TITLE.fitting(ui, &server.name.replace(' ', "\u{a0}"), 630.0, 1);
-        let y = 130.0 + (TITLE.size - t.size) / 2.0;
-        t.paint_in(ui, origin + vec2(40.0, y), &server.name, INK, 630.0, 1);
-        let people = count_people(server.members.len());
-        let about = if server.is_owner { format!("Criado por você, {people}") } else { people };
-        BODY.paint(ui, origin + vec2(40.0, 206.0), &about, INK);
         let (leave, what) = if server.is_owner {
             ("Apagar servidor", Confirm::DeleteServer(id))
         } else {
             ("Sair do servidor", Confirm::LeaveServer(id))
         };
-        if link(ui, origin + vec2(40.0, 270.0), leave, BODY, INK, true).clicked() {
-            return self.go(Screen::Confirm(what));
+        if button(ui, pos2(left, foot), leave, Kind::Text).clicked() {
+            self.go(Screen::Confirm(what));
         }
 
-        let label = BODY.paint(ui, origin + vec2(700.0, 96.0), "Código do convite", INK);
-        let code = TITLE.paint(ui, pos2(label.left(), label.bottom() + 14.0), &spaced(&server.invite), INK);
-        if button(ui, pos2(label.left(), code.bottom() + 14.0), "Copiar convite", Kind::Full).clicked() {
-            self.copy_invite(ui, server);
-        }
-
-        SUBTITLE.paint(ui, origin + vec2(40.0, 370.0), "Grupos", INK);
-        let floor = if server.is_owner { full.bottom() - 112.0 } else { full.bottom() - 20.0 };
-        let area = Rect::from_min_max(origin + vec2(40.0, 410.0), pos2(origin.x + 580.0, floor));
-        self.group_list(ui, view, server, area);
-        if server.is_owner {
-            let at = pos2(origin.x + 40.0, full.bottom() - 92.0);
-            if button(ui, at, "Criar grupo", Kind::Outline).clicked() {
-                return self.go(Screen::NewGroup(id));
-            }
-        }
-
-        SUBTITLE.paint(ui, origin + vec2(700.0, 370.0), "Pessoas", INK);
-        let area = Rect::from_min_max(origin + vec2(680.0, 424.0), pos2(full.right() - 12.0, full.bottom() - 8.0));
-        self.people_list(ui, view, server, area);
-    }
-
-    fn group_list(&mut self, ui: &mut Ui, view: &View, server: &ServerInfo, area: Rect) {
-        scroll(ui, "grupos", area, 76.0 * server.groups.len() as f32, |ui, top| {
-            for (i, group) in server.groups.iter().enumerate() {
-                let row = Rect::from_min_size(pos2(area.left(), top + 76.0 * i as f32), vec2(520.0, 76.0));
-                let label = format!("Entrar em {}", group.name);
-                let enter = clickable(ui, row, ("grupo", group.id), &label);
-                // O link de apagar fica por cima da linha, então ela conta como apontada com ele também.
-                let hot = enter.has_focus() || ui.rect_contains_pointer(row);
-                let line = Rect::from_min_max(pos2(row.left(), row.bottom() - 2.0), row.max);
-                ui.painter().rect_filled(line, 0, if hot { INK } else { LINE });
-                let y = row.center().y;
-                let text_y = y - BODY.line_height() / 2.0;
-                let mut right = row.right();
-                if hot {
-                    Icon::Arrow.paint(ui, pos2(right - 12.0, y), 24.0, INK);
-                    let here = view.snapshot.current_group == Some(group.id);
-                    let text = if here { "Voltar" } else { "Entrar" };
-                    right -= 32.0 + BODY.width(ui, text);
-                    BODY.paint(ui, pos2(right, text_y), text, INK);
-                    if server.is_owner {
-                        right -= 20.0 + BODY.width(ui, "Apagar");
-                        if link(ui, pos2(right, text_y), "Apagar", BODY, INK_SOFT, true).clicked() {
-                            return self.go(Screen::Confirm(Confirm::DeleteGroup(server.id, group.id)));
-                        }
-                    }
-                } else {
-                    let n = group.participants.len();
-                    let text = if n == 0 { "Vazio".to_owned() } else { count_people(n) };
-                    right -= BODY.width(ui, &text);
-                    BODY.paint(ui, pos2(right, text_y), &text, INK_SOFT);
-                }
-                let width = right - row.left() - 16.0;
-                GROUP.paint_in(ui, pos2(row.left(), y - GROUP.line_height() / 2.0), &group.name, INK, width, 1);
-                if enter.clicked() {
-                    self.enter(view, group.id);
-                }
-            }
-        });
-    }
-
-    fn people_list(&mut self, ui: &mut Ui, view: &View, server: &ServerInfo, area: Rect) {
-        let me = self.me();
-        let place = |user| {
-            let groups = server.groups.iter().map(|g| (g, g.participants.iter().find(|p| p.user == user)));
-            groups.into_iter().find_map(|(g, p)| Some((g, p?)))
+        let area = if narrow {
+            Rect::from_min_max(pos2(left, top + 211.0), pos2(col.right(), foot - 8.0))
+        } else {
+            let bottom = bar.map_or(pane.bottom() - 16.0, |top| top - 8.0);
+            Rect::from_min_max(pos2(left + 290.0, top), pos2(col.right(), bottom))
         };
-        let mut members: Vec<_> = server.members.iter().map(|m| (m, place(m.user))).collect();
-        members.sort_by_key(|(m, place)| (m.user != me, !m.online, place.is_none()));
+        self.people_list(ui, view, server, area, if narrow { 46.0 } else { 48.0 });
+    }
 
-        let columns = ((area.width() + 20.0) / 276.0).floor().max(1.0) as usize;
-        let rows = members.len().div_ceil(columns);
-        scroll(ui, "pessoas", area, 84.0 * rows as f32, |ui, top| {
-            let pulse = pulse(ui);
-            for (i, (member, place)) in members.iter().enumerate() {
-                let at = pos2(area.left() + 8.0 + 276.0 * (i % columns) as f32, top + 6.0 + 84.0 * (i / columns) as f32);
-                let cell = Rect::from_min_size(at, vec2(270.0, 76.0));
-                if !ui.is_rect_visible(cell) {
-                    continue;
-                }
-                let look = member_look(member.online, place.map(|(_, p)| self.look(view, p)));
-                Mark::from_id(&member.user).paint(ui.painter(), at + vec2(38.0, 38.0), 76.0, look, INK, pulse);
-                let name =
-                    if member.user == me { format!("{}, você", member.name) } else { member.name.clone() };
-                let status = match place {
-                    Some((group, _)) => group.name.as_str(),
-                    None if member.online => "Início",
-                    None => "Fora do ar",
-                };
-                let text = at + vec2(86.0, 38.0 - 23.1);
-                let name = BODY_STRONG.paint_in(ui, text, &name, INK, 180.0, 1);
-                SMALL.paint_in(ui, pos2(text.x, name.bottom()), status, INK_SOFT, 180.0, 1);
-                ui.interact(cell, Id::unique(("pessoa", i)), Sense::hover())
-                    .on_hover_text(format!("ID: {}", short_id(&member.user)));
+    fn people_list(&mut self, ui: &mut Ui, view: &View, server: &ServerInfo, area: Rect, step: f32) {
+        let p = pal(ui.ctx());
+        let rows = rows(server, &self.me());
+        let mine = self.own_voice(view);
+        let mut child = ui.new_child(UiBuilder::new().id_salt("membros").max_rect(area));
+        child.set_clip_rect(area.expand2(vec2(4.0, 0.0)).intersect(ui.clip_rect()));
+        ScrollArea::vertical().auto_shrink(false).show(&mut child, |ui| {
+            let origin = ui.cursor().top();
+            for (i, row) in rows.iter().enumerate() {
+                let y = origin + step * i as f32 + step / 2.0;
+                let fade = if row.member.online { 1.0 } else { 0.6 };
+                let closed = row.closed || (row.member.user == self.me() && mine.closed);
+                let id = Id::unique(("membro", server.id, row.member.user));
+                let voice = Voice { closed, ..Default::default() };
+                ui.scope(|ui| {
+                    ui.multiply_opacity(fade);
+                    shape::paint(ui, id, pos2(area.left() + 14.0, y), 28.0, shape::of(&row.member.user), voice);
+                    let status = SMALL.paint_right(
+                        ui,
+                        area.right(),
+                        y - SMALL.line_height() / 2.0,
+                        &row.status,
+                        p.soft,
+                        area.width() * 0.45,
+                    );
+                    let at = pos2(area.left() + 42.0, y - BODY.line_height() / 2.0);
+                    BODY.paint(ui, at, &row.member.name, p.ink, status.left() - at.x - 12.0);
+                });
             }
+            let used = Rect::from_min_size(pos2(area.left(), origin), vec2(area.width(), step * rows.len() as f32));
+            ui.allocate_rect(used, Sense::hover());
         });
     }
-}
 
-/// Área que rola quando o conteúdo passa do espaço. `add` recebe o topo do conteúdo.
-fn scroll(ui: &mut Ui, id: &str, area: Rect, height: f32, add: impl FnOnce(&mut Ui, f32)) {
-    ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
-        ui.set_clip_rect(area.intersect(ui.clip_rect()));
-        ScrollArea::vertical().id_salt(id).auto_shrink(false).show(ui, |ui| {
-            let (content, _) = ui.allocate_exact_size(vec2(area.width(), height), Sense::hover());
-            add(ui, content.top());
-        });
-    });
+    /// A conversa em andamento, no pé das telas que não são a lista. Devolve onde ela começa.
+    pub(super) fn bottom_call_bar(&mut self, ui: &mut Ui, layout: Layout, view: &View) -> Option<f32> {
+        view.snapshot.current_group?;
+        let col = column(layout);
+        let top = layout.pane.bottom() - if layout.mode == Mode::Narrow { 82.0 } else { 92.0 };
+        self.call_bar(ui, view, Rect::from_min_size(pos2(col.left(), top), vec2(col.width(), 64.0)));
+        Some(top)
+    }
+
+    pub(super) fn copy_invite(&mut self, ui: &Ui, server: &ServerInfo) {
+        ui.ctx().copy_text(server.invite.clone());
+        self.copied_at = Some(Instant::now());
+    }
+
+    pub(super) fn just_copied(&self, ui: &Ui) -> bool {
+        let Some(left) = self.copied_at.and_then(|at| COPIED_FOR.checked_sub(at.elapsed())) else { return false };
+        ui.ctx().request_repaint_after(left);
+        true
+    }
 }

@@ -105,6 +105,8 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           path: arquivos
+          # Só os binários: o job da imagem Docker também deixa um artefato.
+          pattern: '*-x86_64'
           merge-multiple: true
       - run: gh release create "$GITHUB_REF_NAME" arquivos/* --verify-tag --title "Vozerio $GITHUB_REF_NAME" --generate-notes
         env:

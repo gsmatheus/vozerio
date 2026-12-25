@@ -1,62 +1,88 @@
-//! Cores, letras e ícones do sistema visual (Figma, "Sistema").
+//! Cores, letras e ícones da proposta 3 do Figma, no claro e no escuro.
 
 use eframe::egui::{
-    self, Align, Color32, Context, FontData, FontDefinitions, FontFamily, FontId, Galley, Image, Pos2, Rect,
-    Stroke, TextFormat, Ui,
-    epaint::text::{LayoutJob, TextWrapping, VariationCoords},
+    self, Align, Color32, Context, FontData, FontDefinitions, FontFamily, FontId, Galley, Id, Image, Pos2, Rect,
+    Stroke, TextFormat, Theme, ThemePreference, Ui,
+    epaint::text::{LayoutJob, TextWrapping},
     pos2, vec2,
 };
 use std::sync::Arc;
-use vozerio_protocol::ServerColor;
 
-/// Tamanho em que as telas foram desenhadas. A janela inteira escala a partir dele.
-pub const DESIGN: egui::Vec2 = vec2(1280.0, 800.0);
-pub const TOP_BAR: f32 = 52.0;
+/// Tamanho em que as telas foram desenhadas.
+pub const DESIGN: egui::Vec2 = vec2(960.0, 640.0);
+/// A menor janela em que tudo ainda cabe.
+pub const SMALLEST: egui::Vec2 = vec2(400.0, 600.0);
+/// Altura da barra da janela.
+pub const BAR: f32 = 48.0;
 
-pub const INK: Color32 = Color32::from_rgb(0x25, 0x14, 0x2E);
-pub const INK_SOFT: Color32 = Color32::from_rgb(0x65, 0x56, 0x6D);
-pub const PAPER: Color32 = Color32::WHITE;
-pub const LINE: Color32 = Color32::from_rgb(0xD9, 0xD3, 0xDE);
-/// Só aparece quando a identidade do servidor mudou.
-pub const PEPPER: Color32 = Color32::from_rgb(0xB3, 0x26, 0x1E);
+#[derive(Clone, Copy)]
+pub struct Palette {
+    /// Texto e botões cheios ("tinta").
+    pub ink: Color32,
+    pub soft: Color32,
+    pub paper: Color32,
+    /// Fundo de campos, botões leves e da lista na tela cheia.
+    pub ground: Color32,
+    pub line: Color32,
+}
 
-pub fn color(color: ServerColor) -> Color32 {
-    match color {
-        ServerColor::Goiaba => Color32::from_rgb(0xFF, 0x95, 0x85),
-        ServerColor::Maracuja => Color32::from_rgb(0xFF, 0xC9, 0x4A),
-        ServerColor::Erva => Color32::from_rgb(0x93, 0xD6, 0xA4),
-        ServerColor::Ceu => Color32::from_rgb(0x9F, 0xC9, 0xFF),
-        ServerColor::Ipe => Color32::from_rgb(0xDD, 0xBB, 0xFF),
+const LIGHT: Palette = Palette {
+    ink: Color32::from_rgb(0x1B, 0x1E, 0x24),
+    soft: Color32::from_rgb(0x65, 0x6B, 0x76),
+    paper: Color32::WHITE,
+    ground: Color32::from_rgb(0xF3, 0xF4, 0xF6),
+    line: Color32::from_rgb(0xDC, 0xDF, 0xE4),
+};
+
+const DARK: Palette = Palette {
+    ink: Color32::from_rgb(0xEC, 0xEE, 0xF2),
+    soft: Color32::from_rgb(0xA3, 0xAA, 0xB6),
+    paper: Color32::from_rgb(0x15, 0x18, 0x1E),
+    ground: Color32::from_rgb(0x23, 0x27, 0x2F),
+    line: Color32::from_rgb(0x39, 0x40, 0x4B),
+};
+
+/// Cor de cada uma das nove formas, na ordem dos contornos. Iguais no claro e no escuro.
+pub const VOICES: [Color32; 9] = [
+    Color32::from_rgb(0x6C, 0x9D, 0xFF), // azul
+    Color32::from_rgb(0xFF, 0x8A, 0x70), // coral
+    Color32::from_rgb(0xFF, 0xC8, 0x45), // amarelo
+    Color32::from_rgb(0x58, 0xC2, 0x93), // verde
+    Color32::from_rgb(0xFF, 0x93, 0xC3), // rosa
+    Color32::from_rgb(0xA7, 0x8B, 0xFA), // lilás
+    Color32::from_rgb(0xFF, 0xA1, 0x4A), // laranja
+    Color32::from_rgb(0x54, 0xC5, 0xD9), // ciano
+    Color32::from_rgb(0xA6, 0xC9, 0x3C), // lima
+];
+
+/// Azul dos controles (sensibilidade e chave).
+pub const BLUE: Color32 = VOICES[0];
+
+/// As cores de agora. A troca entre claro e escuro passa suave por todas elas.
+pub fn pal(ctx: &Context) -> Palette {
+    let t = ctx.animate_bool_with_time(Id::unique("tema"), ctx.theme() == Theme::Dark, 0.18);
+    let mix = |a: Color32, b: Color32| a.lerp_to_gamma(b, t);
+    Palette {
+        ink: mix(LIGHT.ink, DARK.ink),
+        soft: mix(LIGHT.soft, DARK.soft),
+        paper: mix(LIGHT.paper, DARK.paper),
+        ground: mix(LIGHT.ground, DARK.ground),
+        line: mix(LIGHT.line, DARK.line),
     }
 }
 
-pub fn color_name(color: ServerColor) -> &'static str {
-    match color {
-        ServerColor::Goiaba => "Goiaba",
-        ServerColor::Maracuja => "Maracujá",
-        ServerColor::Erva => "Erva",
-        ServerColor::Ceu => "Céu",
-        ServerColor::Ipe => "Ipê",
-    }
-}
-
-/// Estilo de texto: tamanho, peso, altura da linha e espaço entre letras (em relação ao tamanho).
+/// Estilo de texto: tamanho, altura da linha e espaço entre letras (em relação ao tamanho).
 #[derive(Clone, Copy)]
 pub struct Type {
     pub size: f32,
-    weight: f32,
     line: f32,
     spacing: f32,
 }
 
-pub const GIANT: Type = Type { size: 112.0, weight: 700.0, line: 0.96, spacing: -0.04 };
-pub const TITLE: Type = Type { size: 64.0, weight: 700.0, line: 1.0, spacing: -0.03 };
-pub const SUBTITLE: Type = Type { size: 36.0, weight: 600.0, line: 1.1, spacing: -0.02 };
-pub const GROUP: Type = Type { size: 26.0, weight: 600.0, line: 1.2, spacing: -0.01 };
-pub const BODY: Type = Type { size: 18.0, weight: 500.0, line: 1.4, spacing: 0.0 };
-pub const BODY_STRONG: Type = Type { weight: 600.0, ..BODY };
-pub const BRAND: Type = Type { weight: 700.0, ..BODY };
-pub const SMALL: Type = Type { size: 15.0, ..BODY };
+pub const TITLE: Type = Type { size: 32.0, line: 1.2, spacing: -0.02 };
+pub const HEAD: Type = Type { size: 20.0, line: 1.4, spacing: -0.005 };
+pub const BODY: Type = Type { size: 16.0, line: 1.5, spacing: 0.0 };
+pub const SMALL: Type = Type { size: 14.0, line: 1.4, spacing: 0.0 };
 
 impl Type {
     pub fn line_height(self) -> f32 {
@@ -69,7 +95,6 @@ impl Type {
             extra_letter_spacing: self.size * self.spacing,
             line_height: Some(self.line_height()),
             color,
-            coords: VariationCoords::new([(b"wght", self.weight)]),
             valign: Align::Center,
             ..Default::default()
         };
@@ -83,22 +108,26 @@ impl Type {
     }
 
     pub fn width(self, ui: &Ui, text: &str) -> f32 {
-        self.layout(ui, text, INK, f32::INFINITY, 1).size().x
+        self.layout(ui, text, Color32::BLACK, f32::INFINITY, 1).size().x
     }
 
-    /// Escreve em uma ou mais linhas, cortando com reticências o que passar de `max_rows`.
-    pub fn paint_in(self, ui: &Ui, pos: Pos2, text: &str, color: Color32, width: f32, max_rows: usize) -> Rect {
-        let galley = self.layout(ui, text, color, width, max_rows);
+    /// Uma linha com o canto de cima em `pos`, cortada com reticências se passar de `width`.
+    pub fn paint(self, ui: &Ui, pos: Pos2, text: &str, color: Color32, width: f32) -> Rect {
+        let galley = self.layout(ui, text, color, width, 1);
         let rect = Rect::from_min_size(pos, galley.size());
         ui.painter().galley(pos, galley, color);
         rect
     }
 
-    pub fn paint(self, ui: &Ui, pos: Pos2, text: &str, color: Color32) -> Rect {
-        self.paint_in(ui, pos, text, color, f32::INFINITY, usize::MAX)
+    /// Uma linha que termina em `right`.
+    pub fn paint_right(self, ui: &Ui, right: f32, y: f32, text: &str, color: Color32, width: f32) -> Rect {
+        let galley = self.layout(ui, text, color, width, 1);
+        let rect = Rect::from_min_size(pos2(right - galley.size().x, y), galley.size());
+        ui.painter().galley(rect.min, galley, color);
+        rect
     }
 
-    /// Escreve uma linha centralizada em `x`, com o topo em `y`.
+    /// Uma linha centralizada em `x`, com o topo em `y`.
     pub fn paint_centered(self, ui: &Ui, x: f32, y: f32, text: &str, color: Color32, width: f32) -> Rect {
         let galley = self.layout(ui, text, color, width, 1);
         let rect = Rect::from_min_size(pos2(x - galley.size().x / 2.0, y), galley.size());
@@ -106,17 +135,14 @@ impl Type {
         rect
     }
 
-    /// Diminui a letra até o texto caber em `rows` linhas sem quebrar palavras.
-    pub fn fitting(self, ui: &Ui, text: &str, width: f32, rows: usize) -> Self {
-        let mut t = self;
-        while t.size > 40.0 {
-            let widest = text.split_whitespace().map(|w| t.width(ui, w)).fold(0.0, f32::max);
-            if widest <= width && t.layout(ui, text, INK, width, usize::MAX).rows.len() <= rows {
-                break;
-            }
-            t.size -= 8.0;
-        }
-        t
+    /// Várias linhas centralizadas em `x`. Devolve o que ocupou.
+    pub fn paint_block(self, ui: &Ui, x: f32, y: f32, text: &str, color: Color32, width: f32) -> Rect {
+        let mut job = self.job(text, color, width, 6);
+        job.halign = Align::Center;
+        let galley = ui.painter().layout_job(job);
+        let rect = Rect::from_min_size(pos2(x - galley.size().x / 2.0, y), galley.size());
+        ui.painter().galley(pos2(x, y), galley, color);
+        rect
     }
 }
 
@@ -136,13 +162,10 @@ icons! {
     Minimize = "minimizar.svg",
     Maximize = "maximizar.svg",
     Close = "fechar.svg",
-    Settings = "ajustes.svg",
     Arrow = "seta.svg",
     Back = "voltar.svg",
-    Mic = "mic.svg",
-    MicOff = "mic-fechado.svg",
-    Headphones = "fone.svg",
     Down = "abaixo.svg",
+    Mini = "mini.svg",
 }
 
 impl Icon {
@@ -153,7 +176,7 @@ impl Icon {
     }
 }
 
-pub fn install(ctx: &Context) {
+pub fn install(ctx: &Context, dark: Option<bool>) {
     egui_extras::install_image_loaders(ctx);
     for (_, uri, svg) in Icon::ALL {
         // Traço branco, para receber qualquer cor ao desenhar.
@@ -163,23 +186,58 @@ pub fn install(ctx: &Context) {
 
     // As fontes padrão ficam de reserva para os caracteres que faltarem.
     let mut fonts = FontDefinitions::default();
-    let radio = FontData::from_static(include_bytes!("../assets/fonte/RadioCanadaBig.ttf"));
-    fonts.font_data.insert("radio".into(), Arc::new(radio));
-    fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "radio".into());
+    let font = FontData::from_static(include_bytes!("../assets/fonte/WixMadeforDisplay.ttf"));
+    fonts.font_data.insert("wix".into(), Arc::new(font));
+    fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "wix".into());
     ctx.set_fonts(fonts);
 
-    ctx.set_theme(egui::Theme::Light);
-    // A janela já escala sozinha.
-    ctx.options_mut(|o| o.zoom_with_keyboard = false);
+    ctx.options_mut(|o| {
+        o.zoom_with_keyboard = false;
+        o.fallback_theme = Theme::Light;
+    });
+    set_dark(ctx, dark);
+    follow_desktop(ctx);
     ctx.all_styles_mut(|style| {
         style.interaction.selectable_labels = false;
-        // As faixas de cor vão até a borda, sem esfumado na rolagem.
         style.spacing.scroll.fade.strength = 0.0;
-        let v = &mut style.visuals;
-        v.panel_fill = PAPER;
-        v.selection.bg_fill = INK.gamma_multiply(0.22);
-        v.selection.stroke = Stroke::new(1.0, INK);
         // Os campos desenham o próprio cursor.
-        v.text_cursor.stroke = Stroke::NONE;
+        style.visuals.text_cursor.stroke = Stroke::NONE;
+    });
+    for (theme, p) in [(Theme::Light, LIGHT), (Theme::Dark, DARK)] {
+        ctx.style_mut_of(theme, |style| {
+            style.visuals.panel_fill = p.paper;
+            style.visuals.selection.bg_fill = BLUE.gamma_multiply(0.35);
+            style.visuals.selection.stroke = Stroke::new(1.0, p.ink);
+        });
+    }
+}
+
+/// `None` acompanha o computador.
+pub fn set_dark(ctx: &Context, dark: Option<bool>) {
+    ctx.set_theme(match dark {
+        Some(true) => ThemePreference::Dark,
+        Some(false) => ThemePreference::Light,
+        None => ThemePreference::System,
+    });
+}
+
+/// No Linux o sistema de janelas não diz se o computador está no escuro; o portal do desktop diz.
+fn follow_desktop(ctx: &Context) {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let answer = std::process::Command::new("gdbus")
+            .args(["call", "--session", "--timeout", "3", "--dest", "org.freedesktop.portal.Desktop"])
+            .args(["--object-path", "/org/freedesktop/portal/desktop"])
+            .args(["--method", "org.freedesktop.portal.Settings.Read"])
+            .args(["org.freedesktop.appearance", "color-scheme"])
+            .output();
+        // A resposta é "(<<uint32 1>>,)", e 1 quer dizer escuro.
+        if answer.is_ok_and(|a| String::from_utf8_lossy(&a.stdout).contains("uint32 1")) {
+            ctx.options_mut(|o| o.fallback_theme = Theme::Dark);
+            ctx.request_repaint();
+        }
     });
 }

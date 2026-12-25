@@ -1,286 +1,260 @@
-//! Na conversa: a cor do servidor toma a janela e quem fala cresce.
+//! Na conversa: as formas dos outros no meio e o próprio microfone embaixo.
 
+use super::column;
 use crate::{
-    mark::{Look, Mark},
+    shape::{self, Voice},
     theme::*,
-    ui::{App, LEVEL_MAX, Screen, count_people, current, elapsed, list_names},
+    ui::{App, Layout, Mode, Screen, current},
     widgets::*,
 };
-use eframe::egui::{Id, Pos2, Rect, Ui, Vec2, pos2, vec2};
-use std::{sync::atomic::Ordering::Relaxed, time::Instant};
-use vozerio_client_core::{Status, View, audio::Problem};
-use vozerio_protocol::{ClientMsg, GroupInfo, Participant, ServerInfo};
+use eframe::egui::{CornerRadius, Id, Pos2, Rect, ScrollArea, Sense, Ui, UiBuilder, emath::easing, pos2, vec2};
+use vozerio_client_core::{View, audio::Problem};
+use vozerio_protocol::Participant;
 
-const TITLE_WIDTH: f32 = 610.0;
+/// Tempo para uma pessoa surgir na conversa.
+const BIRTH: f64 = 0.25;
+const SMALLEST_SHAPE: f32 = 48.0;
 
-struct Slot {
-    center: Pos2,
+/// Como as formas se arrumam numa área: lado de cada uma e quantas por linha.
+struct Grid {
     size: f32,
+    cols: usize,
+    /// Largura de cada lugar, em relação ao lado.
+    spread: f32,
 }
 
-/// Lugar de cada marca: os outros, com o destaque primeiro, e a própria pessoa no fim.
-fn slots(others: usize, lead_size: f32, area: Vec2) -> Vec<Slot> {
-    let shift = vec2(area.x - DESIGN.x, (area.y - DESIGN.y) / 2.0);
-    let at = |x: f32, y: f32, size: f32| Slot { center: pos2(x, y) + shift, size };
-    let lead = at(850.0, 250.0, lead_size);
-    match others {
-        0 => vec![at(850.0, 290.0, 370.0)],
-        1 => vec![lead, at(730.0, 540.0, 210.0)],
-        2 => vec![lead, at(1140.0, 250.0, 230.0), at(730.0, 540.0, 210.0)],
-        3 => vec![
-            lead,
-            at(1140.0, 215.0, 230.0),
-            at(1110.0, 440.0, 230.0),
-            at(670.0, 540.0, 210.0),
-        ],
-        _ => grid(others + 1, Rect::from_min_max(pos2(640.0, 60.0), pos2(area.x - 30.0, area.y - 210.0))),
+impl Grid {
+    /// A maior forma que cabe; mais linhas só quando fazem diferença de verdade.
+    fn fit(count: usize, area: Rect, largest: f32, spread: f32) -> Self {
+        let size_with = |cols: usize| {
+            let rows = count.div_ceil(cols) as f32;
+            let by_width = area.width() / (cols as f32 * spread - (spread - 1.0));
+            let by_height = (area.height() - rows * 28.0 - (rows - 1.0) * 36.0) / (rows * 1.29);
+            largest.min(by_width).min(by_height)
+        };
+        let mut best = (count, size_with(count));
+        for cols in (1..count).rev() {
+            let size = size_with(cols);
+            if size > best.1 * 1.1 {
+                best = (cols, size);
+            }
+        }
+        if best.1 >= SMALLEST_SHAPE {
+            return Self { size: best.1.floor(), cols: best.0, spread };
+        }
+        // Gente demais para a altura: o menor tamanho, e a lista rola.
+        let cols = ((area.width() / SMALLEST_SHAPE + spread - 1.0) / spread) as usize;
+        Self { size: SMALLEST_SHAPE, cols: cols.clamp(1, count), spread }
     }
-}
 
-/// Muita gente: todos do mesmo tamanho, o maior que couber.
-fn grid(count: usize, area: Rect) -> Vec<Slot> {
-    let size_with = |cols: usize| {
-        let rows = count.div_ceil(cols);
-        let cell = area.size() / vec2(cols as f32, rows as f32);
-        cell.x.min(cell.y - 42.0).min(230.0)
-    };
-    let cols = (1..=count).max_by(|a, b| size_with(*a).total_cmp(&size_with(*b))).unwrap_or(1);
-    let (rows, size) = (count.div_ceil(cols), size_with(cols));
-    let cell = area.size() / vec2(cols as f32, rows as f32);
-    let slot = |i: usize| {
-        let row = i / cols;
+    fn gap(&self) -> f32 {
+        (self.size * 0.29).round()
+    }
+
+    /// Forma mais nome.
+    fn cell_height(&self) -> f32 {
+        self.size + self.gap() + HEAD.line_height()
+    }
+
+    fn height(&self, count: usize) -> f32 {
+        let rows = count.div_ceil(self.cols) as f32;
+        rows * self.cell_height() + (rows - 1.0) * 36.0
+    }
+
+    /// Centro da forma na posição `i`, com a primeira linha começando em `top`.
+    fn center(&self, i: usize, count: usize, middle: f32, top: f32) -> Pos2 {
+        let row = i / self.cols;
         // A última linha, mais curta, fica centralizada.
-        let in_row = if row + 1 == rows { count - row * cols } else { cols };
-        let x = area.center().x + ((i % cols) as f32 - (in_row as f32 - 1.0) / 2.0) * cell.x;
-        Slot { center: pos2(x, area.top() + row as f32 * cell.y + size / 2.0), size }
-    };
-    (0..count).map(slot).collect()
-}
-
-/// Tamanho da marca e distância do centro dela até o nome.
-fn mark_and_name(slot: &Slot, others: usize, look: Look, offline: bool) -> (f32, f32) {
-    let (size, below) = match look {
-        // Na grade o nome já fica fora do alcance das ondas.
-        _ if others > 3 => (slot.size, 0.49),
-        Look::Speaking if slot.size > 300.0 => (slot.size, 0.49),
-        // Nos lugares pequenos as ondas precisam caber entre os vizinhos e a barra do microfone.
-        Look::Speaking => (slot.size * 0.82, 0.49),
-        _ if offline => (slot.size, 0.34),
-        _ => (slot.size, 0.33),
-    };
-    (size, size * below + 8.0)
+        let in_row = (count - row * self.cols).min(self.cols);
+        let x = middle + ((i % self.cols) as f32 - (in_row as f32 - 1.0) / 2.0) * self.size * self.spread;
+        pos2(x, top + row as f32 * (self.cell_height() + 36.0) + self.size / 2.0)
+    }
 }
 
 impl App {
-    pub fn call(&mut self, ui: &mut Ui, view: &View) {
+    pub fn call(&mut self, ui: &mut Ui, layout: Layout, view: &View) {
         let Some((server, group)) = current(view) else { return };
-        let full = ui.max_rect();
-        ui.painter().rect_filled(full, 0, color(server.color));
+        let p = pal(ui.ctx());
+        let pane = layout.pane;
+        let col = column(layout);
+        let top = pane.top()
+            + match layout.mode {
+                Mode::Narrow => 70.0,
+                Mode::Middle => 84.0,
+                Mode::Wide => 114.0,
+            };
+        let x = pane.center().x.round();
+        TITLE.paint_centered(ui, x, top, &group.name, p.ink, col.width());
+        let width = BODY.width(ui, &server.name).min(col.width());
+        let zone = Rect::from_min_size(pos2(x - width / 2.0 - 10.0, top + 40.0), vec2(width + 20.0, 24.0));
+        let name = clickable(ui, zone, "servidor da conversa", &format!("Abrir {}", server.name));
+        let name = name.on_hover_text("Convite, grupos e pessoas");
+        highlight(ui, &name, zone, 10, p.ink);
+        BODY.paint_centered(ui, x, top + 40.0, &server.name, p.soft, width + 1.0);
 
-        let title = self.call_title(ui, &group.name);
-        let mic = self.mic_problem();
-        let since = view.snapshot_at.map_or(0, |t| t.elapsed().as_secs());
-        let details = if mic.is_some() {
-            count_people(group.participants.len())
+        let narrow = layout.mode == Mode::Narrow;
+        let footer = pane.bottom() - if narrow { 143.0 } else { 100.0 };
+        let others: Vec<&Participant> = group.participants.iter().filter(|x| x.speaker != view.speaker).collect();
+        // Na tela cheia as formas são maiores e passam da coluna do meio.
+        let half = if layout.mode == Mode::Wide { (pane.width() / 2.0 - 20.0).min(460.0) } else { col.width() / 2.0 };
+        let area = Rect::from_min_max(pos2(x - half, top + 80.0), pos2(x + half, footer - 16.0));
+        // O desenho põe o conjunto um pouco acima do meio do espaço livre.
+        let middle = (top + 64.0 + footer) / 2.0 + if narrow { 2.0 } else { -6.0 };
+        if others.is_empty() {
+            let text = "Só você por enquanto";
+            HEAD.paint_centered(ui, x, middle - 48.0, text, p.soft, col.width());
+            let width = button_width(ui, "Copiar convite");
+            let zone = Rect::from_min_size(pos2(x - width / 2.0, middle), vec2(width, BUTTON));
+            let copied = self.just_copied(ui);
+            if button_in(ui, zone, if copied { "Copiado" } else { "Copiar convite" }, Kind::Light).clicked() {
+                self.copy_invite(ui, server);
+            }
         } else {
-            elapsed(u64::from(group.talking_for.unwrap_or(0)) + since)
-        };
-        let subtitle = format!("{}, {details}", server.name);
-        let at = pos2(title.left(), title.bottom() + 16.0);
-        if link(ui, at, &subtitle, BODY, INK, false).on_hover_text("Convite, grupos e pessoas").clicked() {
+            self.people(ui, layout.mode, view, &others, area, middle);
+        }
+        if name.clicked() {
             self.go(Screen::Server(server.id));
         }
-
-        self.arrange(view, group);
-        self.people(ui, view, group, 370.0, false);
-        if group.participants.len() == 1 {
-            let text = "Só você por enquanto.\nMande o convite para alguém.";
-            BODY.paint_in(ui, pos2(at.x, at.y + 44.0), text, INK, 420.0, 2);
-        }
-
-        let floor = full.bottom() - STRIP_HEIGHT - 24.0;
-        let output = self.client.audio.output_problem().filter(|_| !cfg!(feature = "demo"));
-        if mic.is_some() || output.is_some() {
-            self.sound_notice(ui, mic, output, floor);
-        } else {
-            self.other_groups(ui, view, server, group, floor);
-        }
-        let x = full.right() - 40.0 - button_width(ui, "Convidar");
-        if mic.is_none() && button(ui, pos2(x, floor - BUTTON_HEIGHT), "Convidar", Kind::Outline).clicked() {
-            self.copy_invite(ui, server);
-        }
-
-        let levels = self.levels(91);
-        let gate = (self.profile.settings.gate / LEVEL_MAX).sqrt();
-        // O que fica abaixo do corte não sai daqui, então quase some.
-        let levels: Vec<f32> = levels.into_iter().map(|l| if l < gate { l * 0.3 } else { l }).collect();
-        let (title, hint, voice) = match mic {
-            Some(Problem::Missing) => ("Só ouvindo", "Ligue um microfone para falar", Voice::Silent),
-            Some(Problem::Failed) => ("Só ouvindo", "O microfone não abriu", Voice::Silent),
-            None if self.client.audio.muted.load(Relaxed) => {
-                ("Microfone fechado", "Aperte M para abrir", Voice::Silent)
-            }
-            None => ("Microfone aberto", "Aperte M para fechar", Voice::Live(&levels)),
-        };
-        self.strip(ui, &Strip { title, hint, voice, color: color(server.color) });
+        self.call_footer(ui, layout, view, footer);
     }
 
-    fn strip(&mut self, ui: &mut Ui, strip: &Strip) {
-        let clicks = mic_strip(ui, strip);
-        if clicks.mic {
+    fn people(&mut self, ui: &mut Ui, mode: Mode, view: &View, others: &[&Participant], area: Rect, middle: f32) {
+        let (largest, spread) = match mode {
+            Mode::Narrow => (104.0, 1.49),
+            Mode::Middle => (124.0, 1.74),
+            Mode::Wide => (176.0, 1.68),
+        };
+        let count = others.len();
+        let grid = Grid::fit(count, area, largest, spread);
+        let height = grid.height(count);
+        let x = area.center().x.round();
+        if height <= area.height() + 1.0 {
+            let top = (middle - height / 2.0).clamp(area.top(), (area.bottom() - height).max(area.top())).round();
+            for (i, person) in others.iter().enumerate() {
+                self.person(ui, view, person, grid.center(i, count, x, top), &grid);
+            }
+            return;
+        }
+        let mut child = ui.new_child(UiBuilder::new().id_salt("pessoas").max_rect(area));
+        child.set_clip_rect(area.expand(8.0).intersect(ui.clip_rect()));
+        ScrollArea::vertical().auto_shrink(false).show(&mut child, |ui| {
+            let top = ui.cursor().top() + 8.0;
+            for (i, person) in others.iter().enumerate() {
+                self.person(ui, view, person, grid.center(i, count, x, top), &grid);
+            }
+            let used = Rect::from_min_size(pos2(area.left(), top), vec2(area.width(), height + 8.0));
+            ui.allocate_rect(used, Sense::hover());
+        });
+    }
+
+    /// A forma e o nome de alguém; quando o grupo muda, todos deslizam para o lugar novo.
+    fn person(&mut self, ui: &mut Ui, view: &View, person: &Participant, at: Pos2, grid: &Grid) {
+        let p = pal(ui.ctx());
+        let ctx = ui.ctx().clone();
+        let id = Id::unique(("na conversa", person.speaker));
+        let x = ctx.animate_value_with_time(id.with("x"), at.x, 0.2);
+        let size = ctx.animate_value_with_time(id.with("lado"), grid.size, 0.2);
+        let now = ui.input(|i| i.time);
+        let born = *self.born.entry(person.speaker).or_insert(now);
+        let mut grown = ((now - born) / BIRTH).clamp(0.0, 1.0) as f32;
+        if cfg!(feature = "demo") {
+            grown = 1.0;
+        } else if grown < 1.0 {
+            ctx.request_repaint();
+        }
+        let pop = 0.6 + 0.4 * easing::back_out(grown);
+        let center = pos2(x, at.y);
+        let voice = self.voice(view, person);
+        shape::paint(ui, id, center, size * pop, shape::of(&person.user), voice);
+
+        let t = if size >= 80.0 { HEAD } else { SMALL };
+        let color = if person.muted { p.soft } else { p.ink };
+        let y = at.y + grid.size / 2.0 + grid.gap();
+        let width = grid.size * grid.spread - 8.0;
+        t.paint_centered(ui, x, y, &person.name, color.gamma_multiply(grown), width);
+    }
+
+    fn call_footer(&mut self, ui: &mut Ui, layout: Layout, view: &View, top: f32) {
+        let p = pal(ui.ctx());
+        let col = column(layout);
+        let pane = layout.pane;
+        let output = self.client.audio.output_problem().filter(|_| !cfg!(feature = "demo"));
+        if let Some(problem) = output {
+            let text = match problem {
+                Problem::Missing => "Nenhum fone ou caixa de som. Ligue um para ouvir.",
+                Problem::Failed => "O som não abriu. Escolha outra saída nos ajustes.",
+            };
+            SMALL.paint_centered(ui, pane.center().x, top - 24.0, text, p.soft, col.width());
+        }
+        let (pill, settings, leave) = if layout.mode == Mode::Narrow {
+            let y = pane.bottom() - 63.0;
+            let half = vec2((col.width() - 12.0) / 2.0, BUTTON);
+            (
+                Rect::from_min_size(pos2(col.left(), top), vec2(col.width(), 68.0)),
+                Rect::from_min_size(pos2(col.left(), y), half),
+                Rect::from_min_size(pos2(col.right() - half.x, y), half),
+            )
+        } else {
+            let y = pane.bottom() - 88.0;
+            let (a, b) = (button_width(ui, "Ajustes"), button_width(ui, "Sair"));
+            // O microfone fica no meio do vão entre os dois botões.
+            let middle = (col.left() + a + col.right() - b) / 2.0;
+            (
+                Rect::from_min_size(pos2((middle - 120.0).round(), top), vec2(240.0, 68.0)),
+                Rect::from_min_size(pos2(col.left(), y), vec2(a, BUTTON)),
+                Rect::from_min_size(pos2(col.right() - b, y), vec2(b, BUTTON)),
+            )
+        };
+        self.mic_pill(ui, view, pill);
+        if button_in(ui, settings, "Ajustes", Kind::Light).clicked() {
+            self.go(Screen::Settings);
+        }
+        if button_in(ui, leave, "Sair", Kind::Light).clicked() {
+            self.leave();
+        }
+    }
+
+    /// O botão do microfone, com a própria forma dentro.
+    fn mic_pill(&mut self, ui: &mut Ui, view: &View, rect: Rect) {
+        let p = pal(ui.ctx());
+        let problem = self.mic_problem();
+        let label = match problem {
+            Some(Problem::Missing) => "Sem microfone",
+            Some(Problem::Failed) => "Microfone não abriu",
+            None if self.closed() => "Microfone fechado",
+            None => "Microfone aberto",
+        };
+        let response = clickable(ui, rect, "microfone", label);
+        let response = response.on_hover_text(match problem {
+            Some(_) => "Você só está ouvindo. Confira o aparelho nos ajustes.",
+            None => "Aperte M para abrir ou fechar",
+        });
+        ui.painter().rect_filled(rect, CornerRadius::same(34), p.ground);
+        highlight(ui, &response, rect, 34, p.ink);
+        let content = 40.0 + 14.0 + BODY.width(ui, label);
+        let left = (rect.left() + (rect.width() - content) / 2.0 - 5.0).round();
+        let at = pos2(left + 20.0, rect.center().y);
+        shape::paint(ui, Id::unique("eu no microfone"), at, 40.0, shape::of(&self.me()), self.own_voice(view));
+        let y = rect.center().y - BODY.line_height() / 2.0;
+        BODY.paint(ui, pos2(left + 54.0, y), label, p.ink, rect.width());
+        if response.clicked() && problem.is_none() {
             self.toggle_mute();
         }
-        if clicks.leave {
-            self.client.send(ClientMsg::LeaveGroup);
-        }
-        if clicks.sound && !matches!(strip.voice, Voice::Offline) {
-            self.go(Screen::Sound);
-        }
     }
 
-    fn call_title(&self, ui: &Ui, text: &str) -> Rect {
-        let t = GIANT.fitting(ui, text, TITLE_WIDTH, 2);
-        t.paint_in(ui, ui.max_rect().min + vec2(40.0, 84.0), text, INK, TITLE_WIDTH, 2)
-    }
-
-    /// Mantém cada pessoa no lugar e troca o destaque quando outra começa a falar.
-    fn arrange(&mut self, view: &View, group: &GroupInfo) {
-        let others: Vec<&Participant> = group.participants.iter().filter(|p| p.speaker != view.speaker).collect();
-        self.order.retain(|id| others.iter().any(|p| p.speaker == *id));
-        for p in &others {
-            if !self.order.contains(&p.speaker) {
-                self.order.push(p.speaker);
-            }
+    /// O microfone redondo da barra e da janela mini.
+    pub(super) fn small_mic(&mut self, ui: &mut Ui, view: &View, center: Pos2, fill: eframe::egui::Color32) {
+        let p = pal(ui.ctx());
+        let rect = Rect::from_center_size(center, vec2(44.0, 44.0));
+        let label = if self.closed() { "Abrir o microfone" } else { "Fechar o microfone" };
+        let response = clickable(ui, rect, "microfone pequeno", label).on_hover_text(label);
+        ui.painter().circle_filled(center, 22.0, fill);
+        highlight(ui, &response, rect, 22, p.ink);
+        let voice: Voice = self.own_voice(view);
+        shape::paint(ui, Id::unique("eu no microfone pequeno"), center, 26.0, shape::of(&self.me()), voice);
+        if response.clicked() && self.mic_problem().is_none() {
+            self.toggle_mute();
         }
-        let speaking = |id: &u32| {
-            others.iter().any(|p| p.speaker == *id && self.look(view, p) == Look::Speaking)
-        };
-        // Com muita gente todos têm o mesmo tamanho, então ninguém muda de lugar.
-        if others.len() <= 3
-            && self.order.first().is_some_and(|lead| !speaking(lead))
-            && let Some(i) = self.order.iter().position(speaking)
-        {
-            self.order.swap(0, i);
-        }
-    }
-
-    fn people(&self, ui: &Ui, view: &View, group: &GroupInfo, lead_size: f32, offline: bool) {
-        let full = ui.max_rect();
-        let find = |id: &u32| group.participants.iter().find(|p| p.speaker == *id);
-        let mut people: Vec<&Participant> = self.order.iter().filter_map(find).collect();
-        people.extend(group.participants.iter().find(|p| p.speaker == view.speaker));
-        let others = self.order.len();
-        let pulse = super::home::pulse(ui);
-        for (p, slot) in people.iter().zip(slots(others, lead_size, full.size())) {
-            // As marcas deslizam para o novo lugar.
-            let id = Id::unique(("lugar", p.speaker));
-            let slide = |axis: &str, to: f32| ui.ctx().animate_value_with_time(id.with(axis), to, 0.22);
-            let center = full.min + vec2(slide("x", slot.center.x), slide("y", slot.center.y));
-            let look = if offline { Look::Closed } else { self.look(view, p) };
-            let (size, below) = mark_and_name(&slot, others, look, offline);
-            let (size, below) = (slide("tamanho", size), slide("nome", below));
-            Mark::from_id(&p.user).paint(ui.painter(), center, size, look, INK, pulse);
-
-            let t = match slot.size {
-                s if s > 300.0 => SUBTITLE,
-                s if s > 170.0 => GROUP,
-                s if s > 100.0 => BODY_STRONG,
-                _ => SMALL,
-            };
-            let name = if p.speaker == view.speaker { "Você" } else { &p.name };
-            t.paint_centered(ui, center.x, center.y + below, name, INK, slot.size + 20.0);
-        }
-    }
-
-    fn other_groups(&mut self, ui: &mut Ui, view: &View, server: &ServerInfo, group: &GroupInfo, floor: f32) {
-        const MAX: usize = 5;
-        let others: Vec<&GroupInfo> = server.groups.iter().filter(|g| g.id != group.id).collect();
-        if others.is_empty() {
-            return;
-        }
-        let x = ui.max_rect().left() + 40.0;
-        let (line, gap) = (BODY.line_height(), 6.0);
-        let shown = others.len().min(MAX);
-        let mut y = floor - shown as f32 * (line + gap) - SMALL.line_height();
-        SMALL.paint(ui, pos2(x, y), "Outros grupos daqui", INK);
-        y += SMALL.line_height() + gap;
-        for g in others.into_iter().take(MAX) {
-            let name = BODY_STRONG.paint_in(ui, pos2(x, y), &g.name, INK, 300.0, 1);
-            let who = if g.participants.is_empty() {
-                "Ninguém".to_owned()
-            } else {
-                list_names(g.participants.iter().map(|p| p.name.as_str()))
-            };
-            let who = BODY.paint_in(ui, pos2(name.right() + 12.0, y), &who, INK, 490.0 - name.width(), 1);
-            let label = format!("Ir para {}", g.name);
-            let go = clickable(ui, name.union(who).expand2(vec2(0.0, 3.0)), ("ir", g.id), &label);
-            if go.on_hover_text(label).clicked() {
-                self.enter(view, g.id);
-            }
-            y += line + gap;
-        }
-    }
-
-    fn sound_notice(&mut self, ui: &mut Ui, mic: Option<Problem>, output: Option<Problem>, floor: f32) {
-        let (what, meaning, action) = match (mic, output) {
-            (Some(Problem::Missing), _) => (
-                "Não achei nenhum microfone.",
-                "Você ouve todo mundo, mas ninguém ouve você.",
-                "Escolher microfone",
-            ),
-            (Some(Problem::Failed), _) => (
-                "O microfone não abriu.",
-                "Você ouve todo mundo, mas ninguém ouve você.",
-                "Escolher microfone",
-            ),
-            _ => (
-                "Não achei onde tocar o som.",
-                "As pessoas ouvem você, mas você não ouve ninguém.",
-                "Escolher onde ouvir",
-            ),
-        };
-        let x = ui.max_rect().left() + 40.0;
-        let top = floor - BUTTON_HEIGHT - 18.0 - 2.0 * BODY.line_height();
-        BODY.paint_in(ui, pos2(x, top), &format!("{what}\n{meaning}"), INK, 520.0, 3);
-        if button(ui, pos2(x, floor - BUTTON_HEIGHT), action, Kind::Outline).clicked() {
-            self.go(Screen::Sound);
-        }
-    }
-
-    pub fn reconnecting(&mut self, ui: &mut Ui, view: &View) {
-        let Status::Reconnecting { retry_at } = view.status else { return };
-        let call = current(view);
-        let server = call.map(|(s, _)| s).or(view.snapshot.servers.first());
-        let fill = color(server.map(|s| s.color).unwrap_or_default());
-        ui.painter().rect_filled(ui.max_rect(), 0, fill);
-
-        let title = self.call_title(ui, "Voltando para vocês");
-        let left = retry_at.map(|t| t.saturating_duration_since(Instant::now()).as_secs_f32().ceil() as u32);
-        let text = match left {
-            None | Some(0) => "A conexão caiu. Tentando agora.".to_owned(),
-            Some(1) => "A conexão caiu. Nova tentativa em 1 segundo.".to_owned(),
-            Some(n) => format!("A conexão caiu. Nova tentativa em {n} segundos."),
-        };
-        let text = BODY.paint(ui, pos2(title.left(), title.bottom() + 16.0), &text, INK);
-        let at = pos2(title.left(), text.bottom() + 37.0);
-        let waiting = left.is_some_and(|n| n > 0);
-        let retry = ui.add_enabled_ui(waiting, |ui| button(ui, at, "Tentar agora", Kind::Full)).inner;
-        if retry.clicked() {
-            self.client.retry_now();
-        }
-        let Some((_, group)) = call else {
-            let at = pos2(retry.rect.right() + 14.0, at.y);
-            if button(ui, at, "Trocar de endereço", Kind::Outline).clicked() {
-                self.client.disconnect();
-            }
-            let center = ui.max_rect().min + slots(0, 330.0, ui.max_rect().size())[0].center.to_vec2();
-            Mark::from_id(&self.me()).paint(ui.painter(), center, 330.0, Look::Closed, INK, 0.0);
-            return;
-        };
-        self.arrange(view, group);
-        self.people(ui, view, group, 330.0, true);
-        let (title, hint) = ("Sem conexão", "Sua voz não está saindo");
-        self.strip(ui, &Strip { title, hint, voice: Voice::Offline, color: fill });
     }
 }
 
@@ -288,33 +262,28 @@ impl App {
 mod tests {
     use super::*;
 
-    #[test]
-    fn nome_de_quem_fala_nao_entra_na_barra() {
-        for area in [DESIGN, vec2(1700.0, 800.0), vec2(1280.0, 1000.0)] {
-            for others in 0..40 {
-                for slot in slots(others, 370.0, area) {
-                    let (_, below) = mark_and_name(&slot, others, Look::Speaking, false);
-                    let line = if slot.size > 300.0 { SUBTITLE } else { GROUP }.line_height();
-                    let bottom = slot.center.y + below + line;
-                    assert!(bottom <= area.y - STRIP_HEIGHT, "{others}: {bottom}");
-                }
-            }
-        }
+    fn area(width: f32, height: f32) -> Rect {
+        Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height))
     }
 
     #[test]
-    fn ninguem_se_sobrepoe() {
-        for area in [DESIGN, vec2(1700.0, 800.0), vec2(1280.0, 1000.0)] {
-            for others in 1..40 {
-                let slots = slots(others, 370.0, area);
-                assert_eq!(slots.len(), others + 1);
-                for (i, a) in slots.iter().enumerate() {
-                    assert!(a.size > 20.0 && a.center.x + a.size * 0.4 < area.x);
-                    for b in &slots[i + 1..] {
-                        assert!(a.center.distance(b.center) > (a.size + b.size) * 0.33, "{others} pessoas");
-                    }
-                }
-            }
+    fn tres_pessoas_como_no_desenho() {
+        let grid = Grid::fit(3, area(640.0, 370.0), 124.0, 1.74);
+        assert_eq!((grid.size, grid.cols), (124.0, 3));
+        // Na janela estreita, duas em cima e uma embaixo.
+        let grid = Grid::fit(3, area(360.0, 420.0), 104.0, 1.49);
+        assert_eq!((grid.size, grid.cols), (104.0, 2));
+        // Na tela cheia, maiores e lado a lado.
+        let grid = Grid::fit(3, area(920.0, 560.0), 176.0, 1.68);
+        assert_eq!((grid.size, grid.cols), (176.0, 3));
+    }
+
+    #[test]
+    fn muita_gente_ainda_cabe_na_largura() {
+        for count in [4, 9, 25, 80, 300] {
+            let grid = Grid::fit(count, area(360.0, 300.0), 104.0, 1.49);
+            let width = grid.size * (grid.cols as f32 * grid.spread - (grid.spread - 1.0));
+            assert!(grid.size >= SMALLEST_SHAPE && width <= 361.0, "{count}");
         }
     }
 }

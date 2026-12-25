@@ -20,6 +20,8 @@ pub struct Settings {
     /// Aparelhos escolhidos; `None` acompanha o padrão do sistema.
     pub microphone: Option<String>,
     pub speaker: Option<String>,
+    /// Modo escuro; `None` acompanha o computador.
+    pub dark: Option<bool>,
     /// Impressão digital do certificado de cada servidor já visitado.
     pub known_servers: BTreeMap<String, String>,
 }
@@ -32,6 +34,7 @@ impl Default for Settings {
             gate: 0.008,
             microphone: None,
             speaker: None,
+            dark: None,
             known_servers: BTreeMap::new(),
         }
     }

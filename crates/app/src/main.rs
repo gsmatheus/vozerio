@@ -2,8 +2,9 @@
 
 #[cfg(feature = "demo")]
 mod demo;
-mod mark;
+mod outlines;
 mod screens;
+mod shape;
 mod theme;
 mod ui;
 mod widgets;
@@ -22,10 +23,11 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Vozerio")
             .with_app_id("vozerio")
-            // O topo e as bordas fazem parte do desenho.
+            // O topo, as bordas e os cantos redondos fazem parte do desenho.
             .with_decorations(false)
+            .with_transparent(true)
             .with_inner_size(theme::DESIGN)
-            .with_min_inner_size([800.0, 500.0]),
+            .with_min_inner_size(theme::SMALLEST),
         ..Default::default()
     };
     eframe::run_native(

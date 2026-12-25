@@ -1,9 +1,14 @@
 //! Telas com os dados do Figma, para comparar o app com o desenho (`--features demo`).
 //!
-//! `VOZERIO_DEMO` escolhe a tela, de 1 a 12, na ordem do Figma. De 100 em diante, uma conversa com
-//! esse número menos 100 de outras pessoas; 200 é um Início cheio.
+//! `VOZERIO_DEMO` escolhe a tela: de 1 a 7 na ordem do Figma, depois os estados que ele não mostra.
+//! De 100 em diante, uma conversa com esse número menos 100 de outras pessoas; 200 é um Início cheio.
+//! `VOZERIO_DARK=1` mostra tudo no modo escuro.
 
-use crate::ui::{App, LEVEL_MAX, Screen};
+use crate::{
+    theme::set_dark,
+    ui::{App, Confirm, LEVEL_MAX, Screen},
+};
+use eframe::egui::Context;
 use std::time::{Duration, Instant};
 use vozerio_client_core::{
     Status, View,
@@ -13,9 +18,10 @@ use vozerio_protocol::{GroupId, GroupInfo, Member, Participant, ServerColor, Ser
 
 pub struct Demo {
     pub view: View,
-    pub levels: Vec<f32>,
+    /// Volume do próprio microfone, de 0 a 1.
+    pub level: f32,
     pub mic_problem: Option<Problem>,
-    pub lit_group: Option<GroupId>,
+    pub speaking_me: bool,
 }
 
 const NAMES: [&str; 9] = ["Rita", "Lia", "Caio", "Beto", "Nara", "Davi", "Iara", "Tomé", "Rosa"];
@@ -27,7 +33,7 @@ fn user(n: u8) -> [u8; 32] {
 }
 
 fn person(n: u8) -> Participant {
-    Participant { speaker: n.into(), user: user(n), name: NAMES[n as usize].into(), muted: n == 4 }
+    Participant { speaker: n.into(), user: user(n), name: NAMES[n as usize].into(), muted: matches!(n, 3 | 4) }
 }
 
 fn group(id: GroupId, name: &str, people: &[u8]) -> GroupInfo {
@@ -35,14 +41,13 @@ fn group(id: GroupId, name: &str, people: &[u8]) -> GroupInfo {
     GroupInfo { id, name: name.into(), talking_for: Some(42 * 60), participants }
 }
 
-fn server(id: i64, name: &str, color: ServerColor, groups: Vec<GroupInfo>) -> ServerInfo {
-    let members = [0, 1, 2, 3, 4, 5, 8, 7].map(|n: u8| Member {
-        user: user(n),
-        name: NAMES[n as usize].into(),
-        online: n < 6,
-    });
-    let invite = "K7QF2MXR9T".into();
-    ServerInfo { id, name: name.into(), color, invite, is_owner: true, groups, members: members.into() }
+fn server(id: i64, name: &str, members: &[u8], groups: Vec<GroupInfo>) -> ServerInfo {
+    let members = members
+        .iter()
+        .map(|&n| Member { user: user(n), name: NAMES[n as usize].into(), online: n < 6 })
+        .collect();
+    let invite = "K7RM2WQXPA".into();
+    ServerInfo { id, name: name.into(), color: ServerColor::Goiaba, invite, is_owner: true, groups, members }
 }
 
 fn crowd(id: GroupId, people: usize) -> GroupInfo {
@@ -53,104 +58,78 @@ fn crowd(id: GroupId, people: usize) -> GroupInfo {
     group
 }
 
-/// Soma de morros (centro, largura, altura) mais uma ondulação, como no script do Figma.
-fn hills(count: usize, hills: &[(f32, f32, f32)], shape: impl Fn(f32, f32) -> f32) -> Vec<f32> {
-    let at = |i: usize| {
-        let x = i as f32 / (count - 1) as f32;
-        let g = hills.iter().map(|(c, s, k)| k * (-(x - c).powi(2) / (2.0 * s * s)).exp()).sum();
-        shape(i as f32, g)
-    };
-    (0..count).map(at).collect()
+fn headset(name: &str) -> DeviceInfo {
+    DeviceInfo { id: name.into(), name: name.into() }
 }
 
-pub fn load(app: &mut App) -> bool {
+pub fn load(ctx: &Context, app: &mut App) -> bool {
     let Some(n) = std::env::var("VOZERIO_DEMO").ok().and_then(|n| n.parse::<u32>().ok()) else { return false };
-    let mut talk = vec![
-        group(1, "Conversa fiada", &[1, 2, 3]),
+    let dark = std::env::var_os("VOZERIO_DARK").is_some();
+    app.profile.settings.dark = Some(dark);
+    set_dark(ctx, Some(dark));
+
+    let friends = vec![
+        group(1, "Conversa fiada", &[2, 1, 3]),
         group(2, "Trabalhando junto", &[4, 5]),
         group(3, "Só música", &[]),
     ];
-    if matches!(n, 5 | 6 | 10) {
-        talk[0].participants.push(person(0));
-    }
-    let mut quest = vec![group(4, "Mesa principal", &[6, 7]), group(5, "Plano secreto", &[])];
-    if n == 11 {
-        quest[0].participants.push(person(0));
-    }
-    let mut view = View { status: Status::Online, speaking: vec![1, 6], ..Default::default() };
+    let quest = vec![group(4, "Mesa principal", &[6, 7]), group(5, "Plano secreto", &[])];
+    let mut view = View { status: Status::Online, speaking: vec![1], ..Default::default() };
     view.snapshot_at = Some(Instant::now());
     view.snapshot = Snapshot {
         servers: vec![
-            server(1, "Os de Sempre", ServerColor::Goiaba, talk),
-            server(2, "RPG de Quinta", ServerColor::Maracuja, quest),
-            server(3, "Estúdio Norte", ServerColor::Ceu, vec![group(6, "Geral", &[])]),
+            server(1, "Os de Sempre", &[0, 1, 2, 3, 4, 5, 8], friends),
+            server(2, "RPG de Quinta", &[0, 6, 7], quest),
         ],
-        current_group: match n {
-            5 | 6 | 10 => Some(1),
-            11 => Some(4),
-            _ => None,
-        },
+        current_group: None,
     };
-    let mut demo = Demo { view, levels: Vec::new(), mic_problem: None, lit_group: Some(2) };
+    let mut demo = Demo { view, level: 0.0, mic_problem: None, speaking_me: false };
     app.name = "Rita".into();
     app.address = "voz.exemplo.com".into();
     app.profile.settings.name = if n == 1 { "" } else { "Rita" }.into();
     app.profile.settings.gate = 0.0;
+    app.client.set_muted(false);
+
+    // Onde a pessoa está e por onde passou, para as setas ficarem como no desenho.
+    let in_call = matches!(n, 3 | 4 | 10 | 11 | 12) || n >= 100;
+    if in_call {
+        demo.view.snapshot.servers[0].groups[0].participants.push(person(0));
+        demo.view.snapshot.current_group = Some(1);
+    }
+    let home = [Screen::Home];
+    let (screen, back, forward): (Screen, &[Screen], &[Screen]) = match n {
+        3 | 11 | 12 => (Screen::Call, &home, &[]),
+        4 => (Screen::Home, &[], &[Screen::Call]),
+        5 => (Screen::Server(1), &home, &[]),
+        6 => (Screen::CreateOrJoin, &home, &[]),
+        7 => (Screen::Settings, &home, &[]),
+        13 => (Screen::NewGroup(1), &home, &[]),
+        14 => (Screen::Confirm(Confirm::DeleteServer(1)), &home, &[]),
+        100..200 => (Screen::Call, &home, &[]),
+        _ => (Screen::Home, &[], &[]),
+    };
     match n {
-        2 => {
-            demo.view.snapshot.servers.clear();
-            app.server_name = "Os de Sempre".into();
-            app.invite = "K7QF2MXR9T".into();
-        }
-        4 => {
-            app.go(Screen::NewServer);
-            app.server_name = "Os de Sempre".into();
-        }
-        5 => {
-            let peaks = [
-                (0.12, 0.05, 0.35),
-                (0.24, 0.03, 0.22),
-                (0.44, 0.055, 1.0),
-                (0.55, 0.03, 0.45),
-                (0.7, 0.045, 0.75),
-                (0.8, 0.025, 0.4),
-                (0.91, 0.03, 0.28),
-            ];
-            demo.levels = hills(91, &peaks, |i, g| g * (0.68 + 0.32 * (i * 1.15).sin()));
-        }
-        6 => {
-            demo.view.speaking = vec![2];
-            app.client.set_muted(true);
-        }
-        7 => app.go(Screen::Server(1)),
-        8 => {
-            app.go(Screen::Sound);
-            let peaks = [
-                (0.15, 0.03, 185.0),
-                (0.21, 0.016, 110.0),
-                (0.27, 0.016, 95.0),
-                (0.41, 0.03, 170.0),
-                (0.46, 0.018, 150.0),
-                (0.55, 0.02, 120.0),
-                (0.71, 0.024, 190.0),
-                (0.76, 0.016, 120.0),
-                (0.83, 0.018, 105.0),
-            ];
-            demo.levels = hills(131, &peaks, |i, g| {
-                (34.0 + 10.0 * (i * 1.9).sin() + g * (0.84 + 0.16 * (i * 1.3).sin())) / 290.0
-            });
-            app.profile.settings.gate = (79.0_f32 / 290.0).powi(2) * LEVEL_MAX;
+        1 => app.name = "Rita".into(),
+        6 => app.server_name = "Os de Sempre".into(),
+        7 => {
+            demo.level = 0.64;
+            demo.speaking_me = true;
+            app.profile.settings.gate = 0.34 * 0.34 * LEVEL_MAX;
             app.devices = DeviceList {
-                microphones: ["Headset USB", "Webcam C920"].map(|n| DeviceInfo { id: n.into(), name: n.into() }).into(),
+                microphones: vec![headset("Headset USB"), headset("Webcam C920")],
+                outputs: vec![headset("Fones de ouvido")],
                 default_microphone: Some("Headset USB".into()),
                 default_output: Some("Fones de ouvido".into()),
-                ..Default::default()
             };
         }
-        9 => demo.view.status = Status::Offline,
+        8 => {
+            demo.view.status = Status::Offline;
+            app.address.clear();
+        }
+        9 => demo.view.status = Status::ServerChanged { known: "7".into(), seen: "8".into() },
         10 => {
             // Tempo para a janela abrir e ser capturada com "3 segundos".
-            let retry_at = Some(Instant::now() + Duration::from_millis(6300));
+            let retry_at = Some(Instant::now() + Duration::from_millis(5300));
             demo.view.status = Status::Reconnecting { retry_at };
             demo.view.speaking.clear();
         }
@@ -158,24 +137,27 @@ pub fn load(app: &mut App) -> bool {
             demo.mic_problem = Some(Problem::Missing);
             app.client.set_muted(true);
         }
-        12 => demo.view.status = Status::ServerChanged { known: "7".into(), seen: "8".into() },
+        15 => demo.view.snapshot.servers.clear(),
         _ => {}
     }
     if n >= 200 {
-        let color = |i: usize| ServerColor::ALL[i % 5];
-        let mut servers = Vec::new();
-        for i in 0..6 {
-            let groups = (0..i).map(|g| crowd(100 + (i * 10 + g) as i64, g * 4)).collect();
-            servers.push(server(i as i64, "Nome de servidor comprido demais", color(i), groups));
-        }
-        demo.view.snapshot.servers = servers;
+        demo.view.snapshot.servers = (0..6)
+            .map(|i| {
+                let groups = (0..i).map(|g| crowd(100 + (i * 10 + g) as i64, g * 4)).collect();
+                server(i as i64, "Nome de servidor comprido demais", &[0, 1, 2], groups)
+            })
+            .collect();
     } else if n >= 100 {
         let mut group = crowd(1, n as usize - 100);
         group.participants.push(person(0));
         demo.view.snapshot.servers[0].groups = vec![group];
-        demo.view.snapshot.current_group = Some(1);
-        demo.levels = vec![0.1; 91];
     }
     app.demo = Some(demo);
+    // `jump` lê a conversa da demonstração, por isso vem depois.
+    app.jump(screen, back, forward);
+    // 12 é a janela mini.
+    if n == 12 {
+        app.enter_mini(ctx);
+    }
     true
 }
