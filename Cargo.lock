@@ -5795,6 +5795,8 @@ dependencies = [
  "anyhow",
  "eframe",
  "egui_extras",
+ "serde",
+ "serde_json",
  "tracing",
  "tracing-subscriber",
  "vozerio-client-core",

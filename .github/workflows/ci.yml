@@ -13,8 +13,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Falha se alguma biblioteca do Cargo.lock tiver vulnerabilidade publicada.
-  auditoria:
+  # Fails if any library in Cargo.lock has a published vulnerability.
+  audit:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -23,7 +23,7 @@ jobs:
       - run: cargo install cargo-audit --locked
       - run: cargo audit
 
-  testes:
+  tests:
     strategy:
       fail-fast: false
       matrix:
@@ -37,10 +37,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets --features vozerio/demo --locked -- -D warnings
       - run: cargo test --workspace --locked
-      # Abre o app num Windows de verdade e mostra o registro. Não barra a release: a máquina do
-      # GitHub não tem placa de vídeo, então serve para ler o que aconteceu.
+      # Opens the app on a real Windows and prints the log. Doesn't block the release: the GitHub
+      # runner has no graphics card, so this is just for reading what happened.
       - if: runner.os == 'Windows'
-        name: O app abre no Windows?
+        name: Does the app open on Windows?
         continue-on-error: true
         shell: pwsh
         env:
@@ -50,7 +50,7 @@ jobs:
           cargo build --release --locked -p vozerio
           Start-Process target\release\vozerio.exe
           Start-Sleep 25
-          $aberto = Get-Process vozerio -ErrorAction SilentlyContinue
-          $aberto | Stop-Process -Force
+          $running = Get-Process vozerio -ErrorAction SilentlyContinue
+          $running | Stop-Process -Force
           Get-Content "$env:VOZERIO_HOME\logs\vozerio.log" -ErrorAction SilentlyContinue
-          if (-not $aberto) { throw "o app fechou sozinho" }
+          if (-not $running) { throw "the app closed on its own" }

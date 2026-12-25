@@ -1,10 +1,11 @@
-//! O Início: servidores e grupos numa lista só, e a conversa em andamento embaixo.
+//! Home: servers and groups in a single list, and the call going on below.
 
 use super::column;
 use crate::{
+    i18n::{count_people, fill, t},
     shape::{self, Voice},
     theme::*,
-    ui::{App, Confirm, Layout, Mode, Screen, count_people, current},
+    ui::{App, Confirm, Layout, Mode, Screen, current},
     widgets::*,
 };
 use eframe::egui::{
@@ -13,22 +14,22 @@ use eframe::egui::{
 use vozerio_client_core::View;
 use vozerio_protocol::{ClientMsg, GroupInfo, Participant, ServerInfo};
 
-/// Largura da lista na tela cheia.
+/// Width of the list on a wide window.
 pub const SIDE: f32 = 360.0;
 const ROW: f32 = 52.0;
 
-/// As medidas da lista, que mudam com a largura da janela.
+/// The measurements of the list, which change with the window width.
 struct List {
     left: f32,
     width: f32,
-    /// Margem do texto dentro da linha.
+    /// Margin of the text inside a row.
     pad: f32,
     pad_right: f32,
     shape: f32,
     step: f32,
-    /// Distância do topo da área até o primeiro servidor.
+    /// Distance from the top of the area to the first server.
     top: f32,
-    /// Fundo do grupo em que a pessoa está.
+    /// Background of the group the person is in.
     current: Color32,
     most: usize,
 }
@@ -61,7 +62,7 @@ impl App {
         self.home_footer(ui, view, col.left(), col.right(), bottom, Kind::Light);
     }
 
-    /// Na tela cheia, a lista fica sempre do lado esquerdo.
+    /// On a wide window the list is always on the left.
     pub fn side_list(&mut self, ui: &mut Ui, view: &View, rect: Rect, radius: u8) {
         let p = pal(ui.ctx());
         let corners = CornerRadius { nw: radius, sw: radius, ne: 0, se: 0 };
@@ -83,48 +84,48 @@ impl App {
         self.home_footer(ui, view, rect.left() + 28.0, rect.right() - 28.0, bottom, Kind::Paper);
     }
 
-    /// Tela cheia sem conversa: o lado direito espera um grupo.
+    /// Wide window without a call: the right side waits for a group.
     pub fn pick_a_group(&mut self, ui: &mut Ui, layout: Layout, view: &View) {
         let pane = layout.pane;
         let center = pane.center();
         let voice = Voice { speaking: false, ..self.own_voice(view) };
         let at = pos2(center.x, center.y - 38.0);
-        shape::paint(ui, Id::unique("eu esperando"), at, 124.0, shape::of(&self.me()), voice);
-        let text = "Escolha um grupo para conversar";
-        HEAD.paint_centered(ui, center.x, center.y + 66.0, text, pal(ui.ctx()).soft, pane.width() - 40.0);
+        shape::paint(ui, Id::unique("me waiting"), at, 124.0, shape::of(&self.me()), voice);
+        let soft = pal(ui.ctx()).soft;
+        HEAD.paint_centered(ui, center.x, center.y + 66.0, &t().pick_a_group, soft, pane.width() - 40.0);
     }
 
-    /// "Criar ou entrar" de um lado; a própria pessoa, que leva aos ajustes, do outro.
+    /// "Create or join" on one side; the person, which leads to settings, on the other.
     fn home_footer(&mut self, ui: &mut Ui, view: &View, left: f32, right: f32, y: f32, kind: Kind) {
-        if button(ui, pos2(left, y), "Criar ou entrar", kind).clicked() {
+        if button(ui, pos2(left, y), &t().create_or_join, kind).clicked() {
             self.go(Screen::CreateOrJoin);
         }
         self.me_button(ui, view, right, y);
     }
 
-    /// Nome e forma da pessoa, terminando em `right`.
+    /// The person's name and shape, ending at `right`.
     pub(super) fn me_button(&mut self, ui: &mut Ui, view: &View, right: f32, y: f32) {
         let ink = pal(ui.ctx()).ink;
         let name = self.profile.settings.name.clone();
         let width = BODY.width(ui, &name).min(140.0);
         let zone = Rect::from_min_max(pos2(right - width - 44.0, y), pos2(right + 6.0, y + BUTTON));
-        let response = clickable(ui, zone, "você", "Ajustes").on_hover_text("Ajustes");
+        let response = clickable(ui, zone, "you", &t().settings).on_hover_text(&t().settings);
         highlight(ui, &response, zone, 14, ink);
         BODY.paint_right(ui, right - 36.0, y + 10.0, &name, ink, width + 1.0);
         let voice = Voice { speaking: false, ..self.own_voice(view) };
         let at = pos2(right - 14.0, y + BUTTON / 2.0);
-        shape::paint(ui, Id::unique("eu no rodapé"), at, 28.0, shape::of(&self.me()), voice);
+        shape::paint(ui, Id::unique("me in the footer"), at, 28.0, shape::of(&self.me()), voice);
         if response.clicked() {
             self.go(Screen::Settings);
         }
     }
 
     fn server_list(&mut self, ui: &mut Ui, view: &View, area: Rect, list: &List) {
-        let mut child = ui.new_child(UiBuilder::new().id_salt("lista").max_rect(area));
+        let mut child = ui.new_child(UiBuilder::new().id_salt("list").max_rect(area));
         child.set_clip_rect(area.intersect(ui.clip_rect()));
         ScrollArea::vertical()
             .auto_shrink(false)
-            // Arrastar move a janela; a lista anda pela roda do mouse.
+            // Dragging moves the window; the list scrolls with the mouse wheel.
             .scroll_source(ScrollSource::MOUSE_WHEEL | ScrollSource::SCROLL_BAR)
             .show(&mut child, |ui| {
                 let origin = ui.cursor().top();
@@ -149,15 +150,15 @@ impl App {
         let left = list.left + list.pad;
         let width = SMALL.width(ui, &server.name).min(list.width - 130.0);
         let zone = Rect::from_min_size(pos2(left - 6.0, y), vec2(width + 12.0, 32.0));
-        let name = clickable(ui, zone, ("servidor", server.id), &format!("Abrir {}", server.name));
+        let name = clickable(ui, zone, ("server", server.id), &fill(&t().open_named, &[("name", &server.name)]));
         highlight(ui, &name, zone, 10, p.ink);
         SMALL.paint(ui, pos2(left, y + 6.0), &server.name, p.soft, width + 1.0);
 
-        let width = SMALL.width(ui, "Convidar");
+        let width = SMALL.width(ui, &t().invite_action);
         let zone = Rect::from_min_size(pos2(right - width - 11.0, y), vec2(width + 22.0, 32.0));
-        let invite = clickable(ui, zone, ("convidar", server.id), &format!("Convidar para {}", server.name));
+        let invite = clickable(ui, zone, ("invite", server.id), &fill(&t().invite_to, &[("name", &server.name)]));
         highlight(ui, &invite, zone, 10, p.ink);
-        SMALL.paint(ui, pos2(right - width, y + 6.0), "Convidar", p.soft, width + 1.0);
+        SMALL.paint(ui, pos2(right - width, y + 6.0), &t().invite_action, p.soft, width + 1.0);
         if name.clicked() || invite.clicked() {
             self.go(Screen::Server(server.id));
         }
@@ -169,17 +170,17 @@ impl App {
         let here = view.snapshot.current_group == Some(group.id);
         let people = group.participants.len();
         let label = if here {
-            format!("Voltar para {}", group.name)
+            fill(&t().back_to, &[("name", &group.name)])
         } else {
-            format!("Entrar em {}, {}", group.name, count_people(people))
+            fill(&t().join_group, &[("name", &group.name), ("count", &count_people(people))])
         };
-        let response = clickable(ui, rect, ("grupo", group.id), &label);
+        let response = clickable(ui, rect, ("group", group.id), &label);
         if here {
             ui.painter().rect_filled(rect, CornerRadius::same(14), list.current);
         }
         highlight(ui, &response, rect, 14, p.ink);
 
-        // Com muita gente, sobra um número no lugar das formas que não cabem.
+        // With a crowd, a number stands for the shapes that do not fit.
         let shown = if people > list.most { list.most - 1 } else { people };
         let right = rect.right() - list.pad_right;
         let mut start = right - list.step * shown as f32 + (list.step - list.shape);
@@ -191,7 +192,7 @@ impl App {
         let mut x = start + list.shape / 2.0;
         for person in group.participants.iter().take(shown) {
             let voice = Voice { speaking: false, ..self.voice(view, person) };
-            let id = Id::unique(("na lista", group.id, person.speaker));
+            let id = Id::unique(("in list", group.id, person.speaker));
             shape::paint(ui, id, pos2(x, y + ROW / 2.0), list.shape, shape::of(&person.user), voice);
             x += list.step;
         }
@@ -203,14 +204,14 @@ impl App {
         let mut delete = false;
         if people == 0 {
             if server.is_owner && ui.is_enabled() && response.contains_pointer() {
-                let width = SMALL.width(ui, "Apagar");
+                let width = SMALL.width(ui, &t().delete);
                 let zone = Rect::from_min_size(pos2(right - width - 10.0, y + 10.0), vec2(width + 20.0, 32.0));
-                let erase = clickable(ui, zone, ("apagar", group.id), &format!("Apagar {}", group.name));
+                let erase = clickable(ui, zone, ("delete", group.id), &fill(&t().delete_named, &[("name", &group.name)]));
                 highlight(ui, &erase, zone, 10, p.ink);
-                SMALL.paint(ui, pos2(right - width, y + 16.0), "Apagar", p.ink, width + 1.0);
+                SMALL.paint(ui, pos2(right - width, y + 16.0), &t().delete, p.ink, width + 1.0);
                 delete = erase.clicked();
             } else {
-                SMALL.paint_right(ui, right, y + 16.0, "Vazio", p.soft, 60.0);
+                SMALL.paint_right(ui, right, y + 16.0, &t().empty, p.soft, 60.0);
             }
         }
         if delete || (server.is_owner && response.secondary_clicked()) {
@@ -220,11 +221,11 @@ impl App {
         }
     }
 
-    /// A conversa em andamento, para voltar, fechar o microfone ou sair.
+    /// The call going on: go back to it, turn the microphone off or leave.
     pub(super) fn call_bar(&mut self, ui: &mut Ui, view: &View, rect: Rect) {
         let Some((_, group)) = current(view) else { return };
         let p = pal(ui.ctx());
-        let bar = clickable(ui, rect, "barra da conversa", &format!("Voltar para {}", group.name));
+        let bar = clickable(ui, rect, "call bar", &fill(&t().back_to, &[("name", &group.name)]));
         ui.painter().rect_filled(rect, CornerRadius::same(20), p.ground);
         highlight(ui, &bar, rect, 20, p.ink);
 
@@ -234,7 +235,7 @@ impl App {
         let y = rect.center().y;
         for (i, person) in others.iter().take(shown).enumerate() {
             let voice = Voice { speaking: false, ..self.voice(view, person) };
-            let id = Id::unique(("na barra", person.speaker));
+            let id = Id::unique(("in bar", person.speaker));
             let at = pos2(rect.left() + 32.0 + 34.0 * i as f32, y);
             shape::paint(ui, id, at, 24.0, shape::of(&person.user), voice);
         }
@@ -247,10 +248,10 @@ impl App {
         BODY.paint(ui, pos2(x, y - BODY.line_height() / 2.0), &group.name, p.ink, width);
 
         self.small_mic(ui, view, pos2(rect.right() - 79.0, y), p.paper);
-        let width = BODY.width(ui, "Sair");
+        let width = BODY.width(ui, &t().leave);
         let zone = Rect::from_min_size(pos2(rect.right() - width - 27.0, y - 22.0), vec2(width + 20.0, BUTTON));
-        if button_in(ui, zone, "Sair", Kind::Text).clicked() {
-            // Sai e continua onde está.
+        if button_in(ui, zone, &t().leave, Kind::Text).clicked() {
+            // Leaves and stays where it is.
             self.client.send(ClientMsg::LeaveGroup);
         } else if bar.clicked() {
             self.go(Screen::Call);

@@ -1,9 +1,9 @@
-//! Contornos das nove formas da voz, tirados do Figma ("P3 Forma da voz"), numa caixa de 124 x 124.
-//! Arquivo gerado a partir do desenho: não editar à mão.
+//! Outlines of the nine voice shapes, taken from Figma ("P3 Forma da voz"), in a 124 x 124 box.
+//! File generated from the design: do not edit by hand.
 
 #[rustfmt::skip]
 pub const OUTLINES: [&[[f32; 2]]; 9] = [
-    // Você
+    // You
     &[
         [61.99, 0.00], [63.62, 0.08], [65.23, 0.31], [66.81, 0.70], [68.39, 1.22], [69.91, 1.88], [71.39, 2.68], [72.81, 3.59],
         [74.20, 4.59], [75.51, 5.70], [76.76, 6.86], [77.97, 8.09], [79.11, 9.34], [80.19, 10.63], [81.22, 11.91], [82.20, 13.20],

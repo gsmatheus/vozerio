@@ -1,10 +1,10 @@
-//! Mensagens trocadas entre o app e o servidor do Vozerio.
+//! Messages exchanged between the Vozerio app and server.
 //!
-//! - Controle: um stream QUIC confiável, com mensagens `postcard` prefixadas por tamanho (u32 BE).
-//! - Voz: datagramas QUIC. App → servidor: `marcas (u8) + quadro SFrame`.
-//!   Servidor → app: `falante (u32 BE) + marcas (u8) + quadro SFrame`.
-//!   O quadro vai cifrado de ponta a ponta; as marcas ficam abertas, mas autenticadas.
-//! - Chaves: o MLS troca mensagens pelo stream de controle. O servidor só as ordena e repassa.
+//! - Control: one reliable QUIC stream carrying `postcard` messages prefixed by their size (u32 BE).
+//! - Voice: QUIC datagrams. App → server: `flags (u8) + SFrame frame`.
+//!   Server → app: `speaker (u32 BE) + flags (u8) + SFrame frame`.
+//!   The frame is end-to-end encrypted; the flags are in the clear, but authenticated.
+//! - Keys: MLS exchanges its messages over the control stream. The server only orders and forwards them.
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -14,57 +14,60 @@ pub const PROTOCOL_VERSION: u32 = 3;
 pub const DEFAULT_PORT: u16 = 4720;
 pub const ALPN: &[u8] = b"vozerio/1";
 
-/// Rótulo usado para derivar da sessão TLS os bytes que o app assina ao entrar.
+/// Label used to derive from the TLS session the bytes the app signs when logging in.
 pub const AUTH_LABEL: &[u8] = b"EXPORTER-vozerio-auth-v1";
 
-/// Código de fechamento QUIC: o mesmo ID entrou por outra conexão.
+/// QUIC close code: the same ID logged in on another connection.
 pub const CLOSE_REPLACED: u32 = 1;
 
-/// Antes de se identificar, a pessoa só manda a apresentação.
+/// Before identifying themselves, a person only sends the greeting.
 pub const MAX_HELLO_MSG: usize = 4 * 1024;
-/// Uma troca de chaves de uma chamada cheia passa dos 10 KB.
+/// A key exchange in a full call goes over 10 KB.
 pub const MAX_CLIENT_MSG: usize = 64 * 1024;
 pub const MAX_SERVER_MSG: usize = 4 * 1024 * 1024;
 pub const MAX_OPUS_BYTES: usize = 1000;
-/// Um pedido de entrada nas chaves (pacote de chaves e assinatura do convite) tem uns 500 bytes.
+/// A request to join the keys (key package and invite signature) is about 500 bytes.
 pub const MAX_JOIN_BYTES: usize = 2 * 1024;
-/// Marca de quadro que encerra um trecho de fala.
+/// Frame flag that ends a stretch of speech.
 pub const VOICE_END: u8 = 1;
-/// Marcas, cabeçalho SFrame (até 17 bytes), Opus e selo de 16 bytes.
+/// Flags, SFrame header (up to 17 bytes), Opus and a 16-byte tag.
 pub const MAX_VOICE_BYTES: usize = 1 + 17 + MAX_OPUS_BYTES + 16;
 pub const MAX_NAME_CHARS: usize = 32;
+pub const MAX_GROUP_PARTICIPANTS: usize = 25;
+pub const MAX_GROUPS_PER_SERVER: usize = 50;
+pub const MAX_SERVERS_PER_USER: usize = 50;
 
 pub const SAMPLE_RATE: u32 = 48_000;
 /// 20 ms, mono, 48 kHz.
 pub const FRAME_SAMPLES: usize = 960;
 
-/// Chave pública Ed25519: é o ID único da pessoa.
+/// Ed25519 public key: the person's unique ID.
 pub type UserId = [u8; 32];
-/// Identifica uma conexão dentro dos pacotes de voz.
+/// Identifies a connection inside voice packets.
 pub type SpeakerId = u32;
 pub type ServerId = i64;
 pub type GroupId = i64;
 
-/// Cor de um servidor, escolhida por quem o cria.
+/// A server's colour, chosen by whoever creates it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServerColor {
     #[default]
-    Goiaba,
-    Maracuja,
-    Erva,
-    Ceu,
+    Guava,
+    PassionFruit,
+    Herb,
+    Sky,
     Ipe,
 }
 
 impl ServerColor {
-    /// A posição na lista é o número gravado no banco: não reordene.
-    pub const ALL: [Self; 5] = [Self::Goiaba, Self::Maracuja, Self::Erva, Self::Ceu, Self::Ipe];
+    /// The position in this list is the number stored in the database: do not reorder.
+    pub const ALL: [Self; 5] = [Self::Guava, Self::PassionFruit, Self::Herb, Self::Sky, Self::Ipe];
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ClientMsg {
-    /// Primeira mensagem. `signature` cobre os bytes exportados da sessão TLS,
-    /// então não pode ser reaproveitada em outra conexão.
+    /// First message. `signature` covers bytes exported from the TLS session,
+    /// so it cannot be replayed on another connection.
     Hello { version: u32, user: UserId, signature: Vec<u8>, name: String },
     SetName(String),
     CreateServer { name: String, color: ServerColor },
@@ -73,39 +76,81 @@ pub enum ClientMsg {
     DeleteServer(ServerId),
     CreateGroup { server: ServerId, name: String },
     DeleteGroup(GroupId),
-    /// `join` é o pedido de entrada nas chaves da chamada, assinado com o segredo do convite.
-    /// `attempt` numera os pedidos da pessoa e volta em `CallStart`.
+    /// `join` is the request to join the call's keys, signed with the invite secret.
+    /// `attempt` numbers the person's requests and comes back in `CallStart`.
     EnterGroup { group: GroupId, attempt: u32, join: Vec<u8> },
     LeaveGroup,
     SetMuted(bool),
-    /// Resposta a `CallChange`. `commit` vazio: não havia o que mudar.
+    /// Reply to `CallChange`. Empty `commit`: there was nothing to change.
     CallCommit { group: GroupId, epoch: u64, commit: Vec<u8>, welcome: Vec<u8>, refused: Vec<UserId> },
+    /// The owner takes someone out of the server, which also replaces the invite.
+    RemoveMember { server: ServerId, user: UserId },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ServerMsg {
     Welcome { speaker: SpeakerId },
-    /// Entrada recusada; o servidor fecha a conexão em seguida.
+    /// Login turned down because the versions differ; the server then closes the connection.
+    /// The text is only for apps older than the reason codes, so keep this variant where it is.
     Rejected(String),
-    /// Tudo o que a pessoa pode ver. Substitui o estado anterior.
+    /// Everything the person may see. Replaces the previous state.
     State(Snapshot),
-    /// Quem está falando agora nos grupos que a pessoa pode ver.
+    /// Who is speaking right now in the groups the person may see.
     Speaking(Vec<SpeakerId>),
-    /// Um pedido falhou, mas a conexão continua.
-    Error(String),
-    /// Você é a primeira pessoa da chamada: crie as chaves.
+    /// A request failed, but the connection stays up.
+    Error(Refusal),
+    /// You are the first person in the call: create the keys.
     CallStart { group: GroupId, attempt: u32 },
-    /// Troque as chaves para pôr e tirar estas pessoas.
+    /// Change the keys to add and remove these people.
     CallChange { group: GroupId, epoch: u64, add: Vec<Joiner>, remove: Vec<UserId> },
-    /// Troca de chaves aceita. `mine`: foi você quem a fez.
+    /// Key exchange accepted. `mine`: you were the one who made it.
     CallCommit { group: GroupId, commit: Vec<u8>, mine: bool },
-    /// Você entrou nas chaves da chamada.
+    /// You are now part of the call's keys.
     CallWelcome { group: GroupId, welcome: Vec<u8> },
-    /// A entrada na chamada não foi aceita.
-    CallRefused { group: GroupId, reason: String },
+    /// Joining the call was not accepted.
+    CallRefused { group: GroupId, reason: Refusal },
+    /// Login turned down for any other reason; the server then closes the connection.
+    Refused(Refusal),
 }
 
-/// Alguém esperando entrar nas chaves de uma chamada.
+/// Why the server turned something down. The app words it in the person's language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Refusal {
+    EmptyName,
+    NameTooLong,
+    NameInvalidCharacters,
+    UnexpectedMessage,
+    InvalidSession,
+    UnconfirmedId,
+    NoNewPeople,
+    TooManyNewIds,
+    NoNewServers,
+    TooManyNewServers,
+    ServerLimit,
+    GroupLimit,
+    InviteNotFound,
+    OwnerCannotLeave,
+    OwnerOnly,
+    GroupNotFound,
+    GroupFull,
+    InvalidJoinRequest,
+    OutdatedInvite,
+    KeyExchangeTimeout,
+    NotAMember,
+    OwnerCannotBeRemoved,
+    Internal,
+}
+
+/// For logs and command-line tools; the app has its own translated text.
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self, f)
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+/// Someone waiting to join a call's keys.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Joiner {
     pub user: UserId,
@@ -115,7 +160,7 @@ pub struct Joiner {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub servers: Vec<ServerInfo>,
-    /// Grupo de voz em que esta conexão está.
+    /// Voice group this connection is in.
     pub current_group: Option<GroupId>,
 }
 
@@ -134,7 +179,7 @@ pub struct ServerInfo {
 pub struct GroupInfo {
     pub id: GroupId,
     pub name: String,
-    /// Há quantos segundos a conversa começou, no momento do envio.
+    /// How many seconds ago the conversation started, when this was sent.
     pub talking_for: Option<u32>,
     pub participants: Vec<Participant>,
 }
@@ -163,33 +208,33 @@ pub async fn write_msg<W: AsyncWrite + Unpin, T: Serialize>(w: &mut W, msg: &T) 
     Ok(())
 }
 
-/// Não é cancel-safe: use em uma tarefa própria, nunca direto em `select!`.
+/// Not cancel-safe: run it in its own task, never directly in `select!`.
 pub async fn read_msg<R: AsyncRead + Unpin, T: DeserializeOwned>(r: &mut R, max: usize) -> Result<T> {
-    let len = r.read_u32().await.context("conexão encerrada")? as usize;
+    let len = r.read_u32().await.context("connection closed")? as usize;
     if len > max {
-        bail!("mensagem grande demais ({len} bytes)");
+        bail!("message too large ({len} bytes)");
     }
     let mut body = vec![0; len];
     r.read_exact(&mut body).await?;
-    postcard::from_bytes(&body).context("mensagem inválida")
+    postcard::from_bytes(&body).context("invalid message")
 }
 
-/// Remove espaços das pontas e valida o tamanho de nomes de pessoas, servidores e grupos.
-pub fn clean_name(name: &str) -> Result<String> {
+/// Trims the ends and checks the length of person, server and group names.
+pub fn clean_name(name: &str) -> Result<String, Refusal> {
     let name = name.trim();
     if name.is_empty() {
-        bail!("O nome não pode ficar vazio.");
+        return Err(Refusal::EmptyName);
     }
     if name.chars().count() > MAX_NAME_CHARS {
-        bail!("O nome pode ter no máximo {MAX_NAME_CHARS} caracteres.");
+        return Err(Refusal::NameTooLong);
     }
     if name.chars().any(char::is_control) {
-        bail!("O nome tem caracteres inválidos.");
+        return Err(Refusal::NameInvalidCharacters);
     }
     Ok(name.to_owned())
 }
 
-/// Forma curta do ID, para mostrar na tela.
+/// Short form of the ID, to show on screen.
 pub fn short_id(user: &UserId) -> String {
     let hex: String = user[..6].iter().map(|b| format!("{b:02x}")).collect();
     format!("{}-{}-{}", &hex[..4], &hex[4..8], &hex[8..])
@@ -200,24 +245,24 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn mensagem_vai_e_volta() {
+    async fn message_round_trip() {
         let (mut a, mut b) = tokio::io::duplex(1024);
-        write_msg(&mut a, &ClientMsg::CreateServer { name: "Casa".into(), color: ServerColor::Erva }).await.unwrap();
+        write_msg(&mut a, &ClientMsg::CreateServer { name: "Home".into(), color: ServerColor::Herb }).await.unwrap();
         let got: ClientMsg = read_msg(&mut b, MAX_CLIENT_MSG).await.unwrap();
-        assert!(matches!(got, ClientMsg::CreateServer { name, color: ServerColor::Erva } if name == "Casa"));
+        assert!(matches!(got, ClientMsg::CreateServer { name, color: ServerColor::Herb } if name == "Home"));
     }
 
     #[tokio::test]
-    async fn recusa_mensagem_grande() {
+    async fn oversized_message_is_refused() {
         let (mut a, mut b) = tokio::io::duplex(1024);
         a.write_all(&u32::MAX.to_be_bytes()).await.unwrap();
         assert!(read_msg::<_, ClientMsg>(&mut b, MAX_CLIENT_MSG).await.is_err());
     }
 
     #[test]
-    fn valida_nomes() {
+    fn names_are_checked() {
         assert_eq!(clean_name("  Ana ").unwrap(), "Ana");
-        assert!(clean_name("   ").is_err());
+        assert_eq!(clean_name("   "), Err(Refusal::EmptyName));
         assert!(clean_name("a\nb").is_err());
         assert!(clean_name(&"é".repeat(32)).is_ok());
         assert!(clean_name(&"é".repeat(33)).is_err());

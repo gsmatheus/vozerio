@@ -17,7 +17,7 @@ A small Rust server of your own sits in the middle.
 </div>
 
 Vozerio does voice and nothing else: no video, no screen sharing and no text chat.
-The interface is currently in Brazilian Portuguese.
+The interface comes in English (default) and Brazilian Portuguese.
 
 ## Features
 
@@ -28,7 +28,9 @@ The interface is currently in Brazilian Portuguese.
   Filled means the microphone is open, ripples mean they are speaking, and an outline means muted.
 - **One key to mute.** Press `M` during a call.
 - **Mini window.** Shrink the call to a small floating bar that asks to stay on top of other windows.
-- **Sound settings.** Choose microphone and output, listen to your own voice and drag the noise threshold.
+- **Settings from anywhere.** The gear in the window bar, even before connecting: microphone, output,
+  noise threshold, hearing your own voice, theme and language.
+- **Remove people.** The owner of a server can take someone out, which also replaces the invite.
 - **Light and dark themes**, with a layout that adapts from a narrow strip to a wide window.
 - **Reconnects by itself** when the server restarts or the network drops.
 
@@ -74,8 +76,8 @@ The interface is currently in Brazilian Portuguese.
   </tr>
   <tr>
     <td align="center">Invite and members</td>
-    <td align="center">Sound settings</td>
-    <td align="center">Sound settings, dark</td>
+    <td align="center">Settings</td>
+    <td align="center">Settings, dark</td>
   </tr>
 </table>
 
@@ -106,7 +108,7 @@ To talk to someone, you both connect to the same server: type its address on the
 
 ## When the app does not open
 
-Every launch writes a log, and the previous one is kept next to it as `vozerio-anterior.log`:
+Every launch writes a log, and the previous one is kept next to it as `vozerio-previous.log`:
 
 | System | Log file |
 | --- | --- |
@@ -170,9 +172,12 @@ Run a single copy of the service: the database and the calls live inside it.
 
 </details>
 
-App and server must be on the same version. When updating, restart the server: old data is converted
-automatically. After updating from 0.0.x without encryption, the owner of each server copies the invite
-again and every member pastes it once under "Criar ou entrar".
+App and server must be on the same version: 0.0.3 speaks a new protocol, so update both together. When
+updating, restart the server: old data is converted automatically. After updating from 0.0.2 or older
+(without encryption), the owner of each server copies the invite again and every member pastes it once
+under "Create or join".
+
+The same goes after removing someone: the invite is replaced, and everyone who stays pastes the new one.
 
 ## How it works
 
@@ -213,9 +218,9 @@ flowchart LR
 - No echo cancellation: use headphones.
 - The server still knows who is in each group, their IP addresses, when they speak, and the names of
   servers and groups. It can drop or delay a call, but not listen to it.
-- A member cannot be removed from a server yet, so anyone who has the invite can join its calls.
+- There is no ban list: someone who was removed can come back if they are given the new invite.
+- Removing someone goes through the server, so a dishonest server could pretend to have done it.
 - Networks that block UDP cannot connect.
-- The interface is only in Portuguese.
 - The mini window cannot stay on top on Wayland.
 - There is no macOS build.
 
@@ -229,20 +234,27 @@ cargo test --workspace
 cargo clippy --workspace --all-targets --features vozerio/demo -- -D warnings
 ```
 
-To open a screen with sample data and no server, use `demo` mode. Numbers 1 to 12 are the design
-screens, `100 + N` is a call with N more people and `200` is a full home screen:
+To open a screen with sample data and no server, use `demo` mode. Numbers 1 to 16 are screens,
+`100 + N` is a call with N more people and `200` is a full home screen. Add `VOZERIO_DARK=1` for the
+dark theme or `VOZERIO_LANG=pt-BR` for Portuguese:
 
 ```bash
 VOZERIO_DEMO=4 cargo run -p vozerio --features demo
 ```
+
+### Translations
+
+Every text of the interface is in `crates/app/lang/`, one JSON file per language, all with the same
+keys (a test checks it). To add a language, create its file, add a variant to `Language` in
+`crates/client-core/src/profile.rs` and list the file in `crates/app/src/i18n.rs`.
 
 ### Releasing a version
 
 Commits on `main` only run the tests. To release, with everything committed:
 
 ```bash
-./release.sh 0.0.3
+./release.sh 0.0.4
 ```
 
-It bumps the version, creates the `v0.0.3` tag and pushes it. GitHub then runs the tests, builds the
+It bumps the version, creates the `v0.0.4` tag and pushes it. GitHub then runs the tests, builds the
 Linux and Windows programs, publishes the server image, creates the release and notifies EasyPanel.

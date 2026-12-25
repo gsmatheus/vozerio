@@ -1,4 +1,4 @@
-//! ID único e preferências, gravados na pasta de configuração da pessoa.
+//! Unique ID and preferences, saved in the person's configuration folder.
 
 use anyhow::{Context, Result, bail};
 use ed25519_dalek::SigningKey;
@@ -10,20 +10,55 @@ use std::{
 };
 use vozerio_protocol::UserId;
 
+/// Language of the interface.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String", into = "&'static str")]
+pub enum Language {
+    #[default]
+    English,
+    PortugueseBrazil,
+}
+
+impl Language {
+    pub const ALL: [Self; 2] = [Self::English, Self::PortugueseBrazil];
+
+    /// The code saved in the settings file.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::English => "en",
+            Self::PortugueseBrazil => "pt-BR",
+        }
+    }
+}
+
+/// An unknown code, say from a newer version, falls back to English.
+impl From<String> for Language {
+    fn from(code: String) -> Self {
+        Self::ALL.into_iter().find(|l| l.code() == code).unwrap_or_default()
+    }
+}
+
+impl From<Language> for &'static str {
+    fn from(language: Language) -> Self {
+        language.code()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub name: String,
     pub server: String,
-    /// Volume mínimo para o microfone transmitir (0 transmite sempre).
+    /// Minimum volume for the microphone to transmit (0 always transmits).
     pub gate: f32,
-    /// Aparelhos escolhidos; `None` acompanha o padrão do sistema.
+    /// Chosen devices; `None` follows the system default.
     pub microphone: Option<String>,
     pub speaker: Option<String>,
-    /// Modo escuro; `None` acompanha o computador.
+    /// Dark mode; `None` follows the computer.
     pub dark: Option<bool>,
-    /// Impressão digital do certificado de cada servidor já visitado.
+    /// Certificate fingerprint of every server visited.
     pub known_servers: BTreeMap<String, String>,
+    pub language: Language,
 }
 
 impl Default for Settings {
@@ -36,6 +71,7 @@ impl Default for Settings {
             speaker: None,
             dark: None,
             known_servers: BTreeMap::new(),
+            language: Language::default(),
         }
     }
 }
@@ -47,16 +83,25 @@ pub struct Profile {
 }
 
 impl Profile {
-    /// Usa `VOZERIO_HOME`, se definida, ou a pasta de configuração do sistema.
+    /// Uses `VOZERIO_HOME`, if set, or the system's configuration folder.
     pub fn load_default() -> Result<Self> {
         Self::load(&Self::default_dir()?)
     }
 
-    /// Onde ficam a identidade, os ajustes e o registro.
+    /// The language chosen before, without creating anything: for errors shown before the app opens.
+    pub fn saved_language() -> Language {
+        let read = || {
+            let raw = std::fs::read(Self::default_dir().ok()?.join("settings.json")).ok()?;
+            serde_json::from_slice::<Settings>(&raw).ok()
+        };
+        read().map(|s| s.language).unwrap_or_default()
+    }
+
+    /// Where the identity, the settings and the log live.
     pub fn default_dir() -> Result<PathBuf> {
         Ok(match std::env::var_os("VOZERIO_HOME") {
             Some(dir) => dir.into(),
-            None => dirs::config_dir().context("pasta de configuração não encontrada")?.join("vozerio"),
+            None => dirs::config_dir().context("configuration folder not found")?.join("vozerio"),
         })
     }
 
@@ -65,13 +110,13 @@ impl Profile {
     }
 
     pub fn load(dir: &Path) -> Result<Self> {
-        std::fs::create_dir_all(dir).with_context(|| format!("criando {}", dir.display()))?;
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         let key = load_or_create_key(&dir.join("identity.key"))?;
         let path = dir.join("settings.json");
         let settings = match std::fs::read(&path) {
-            Ok(raw) => serde_json::from_slice(&raw).with_context(|| format!("lendo {}", path.display()))?,
+            Ok(raw) => serde_json::from_slice(&raw).with_context(|| format!("reading {}", path.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
-            Err(e) => return Err(e).with_context(|| format!("lendo {}", path.display())),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
         Ok(Self { dir: dir.to_owned(), key, settings })
     }
@@ -96,25 +141,25 @@ impl Profile {
     }
 }
 
-/// Nunca substitui um arquivo existente: perder a chave é perder o ID.
+/// Never replaces an existing file: losing the key is losing the ID.
 fn load_or_create_key(path: &Path) -> Result<SigningKey> {
     match std::fs::read(path) {
         Ok(raw) => match <[u8; 32]>::try_from(raw) {
             Ok(secret) => Ok(SigningKey::from_bytes(&secret)),
-            Err(_) => bail!("O arquivo de identidade {} está danificado.", path.display()),
+            Err(_) => bail!("The identity file {} is damaged.", path.display()),
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let mut secret = [0; 32];
-            getrandom::fill(&mut secret).map_err(|e| anyhow::anyhow!("gerador aleatório: {e}"))?;
+            getrandom::fill(&mut secret).map_err(|e| anyhow::anyhow!("random generator: {e}"))?;
             let mut options = std::fs::OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]
             std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-            let mut file = options.open(path).with_context(|| format!("criando {}", path.display()))?;
+            let mut file = options.open(path).with_context(|| format!("creating {}", path.display()))?;
             file.write_all(&secret)?;
             file.sync_all()?;
             Ok(SigningKey::from_bytes(&secret))
         }
-        Err(e) => Err(e).with_context(|| format!("lendo {}", path.display())),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
 }

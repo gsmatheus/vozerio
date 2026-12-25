@@ -1,10 +1,10 @@
-//! O app de verdade diante de um servidor que mente: nada do que ele inventa pode virar uma chamada
-//! com mais gente, nem virar som.
+//! The real app facing a server that lies: nothing it makes up can become a call with more people,
+//! or become sound.
 
-mod comum;
+mod common;
 
 use bytes::Bytes;
-use comum::*;
+use common::*;
 use openmls::prelude::{tls_codec::*, *};
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::OpenMlsRustCrypto;
@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::time::{sleep, timeout};
 use vozerio_client_core::{
-    Client, Invite,
+    Client, Invite, Notice,
     e2ee::{Call, Media, mixer_id},
     invite::scope,
 };
@@ -29,7 +29,7 @@ struct Liar {
     send: SendStream,
     recv: RecvStream,
     victim: UserId,
-    /// A que o segredo do convite pertence neste servidor.
+    /// What the invite secret belongs to on this server.
     scope: String,
 }
 
@@ -38,7 +38,7 @@ impl Liar {
         write_msg(&mut self.send, &msg).await.unwrap();
     }
 
-    /// Lê até o app mandar o que interessa.
+    /// Reads until the app sends what is of interest.
     async fn hear<T>(&mut self, pick: impl Fn(ClientMsg) -> Option<T>) -> T {
         self.hear_within(Duration::from_secs(5), pick).await
     }
@@ -52,7 +52,7 @@ impl Liar {
             }
         })
         .await
-        .expect("o app não mandou a mensagem esperada")
+        .expect("the app did not send the expected message")
     }
 
     fn state(&self, inside: bool, people: &[(UserId, SpeakerId, &str)]) -> ServerMsg {
@@ -60,10 +60,10 @@ impl Liar {
             .iter()
             .map(|&(user, speaker, name)| Participant { speaker, user, name: name.into(), muted: false })
             .collect();
-        let group = GroupInfo { id: GROUP, name: "Geral".into(), talking_for: None, participants };
+        let group = GroupInfo { id: GROUP, name: "General".into(), talking_for: None, participants };
         let server = ServerInfo {
             id: 1,
-            name: "Casa".into(),
+            name: "Home".into(),
             color: ServerColor::Ipe,
             invite: CODE.into(),
             is_owner: false,
@@ -73,16 +73,16 @@ impl Liar {
         ServerMsg::State(Snapshot { servers: vec![server], current_group: inside.then_some(GROUP) })
     }
 
-    /// Manda um datagrama e diz se o app o tocou.
+    /// Sends a datagram and says whether the app played it.
     async fn plays(&self, app: &Client, speaker: SpeakerId, datagram: Vec<u8>) -> bool {
         self.conn.send_datagram(Bytes::from(datagram)).unwrap();
-        // Bem antes dos 250 ms em que o app apaga o "falando".
+        // Well before the 250 ms after which the app clears "speaking".
         sleep(Duration::from_millis(100)).await;
         app.audio.is_speaking(speaker)
     }
 }
 
-/// Sobe o servidor falso, conecta o app a ele e o leva até pedir para entrar na chamada.
+/// Starts the fake server, connects the app to it and leads it up to asking to join the call.
 async fn lure(dir: &Dir) -> (Liar, Client, Vec<u8>) {
     let made = rcgen::generate_simple_self_signed(vec!["vozerio".to_owned()]).unwrap();
     let cert = made.cert.der().to_vec();
@@ -107,17 +107,17 @@ async fn lure(dir: &Dir) -> (Liar, Client, Vec<u8>) {
     let conn = endpoint.accept().await.unwrap().await.unwrap();
     let (send, mut recv) = conn.accept_bi().await.unwrap();
     let ClientMsg::Hello { user, .. } = read_msg(&mut recv, MAX_HELLO_MSG).await.unwrap() else {
-        panic!("sem apresentação")
+        panic!("no hello")
     };
     let mut liar = Liar { conn, send, recv, victim: user, scope: scope(&print, CODE) };
     liar.say(ServerMsg::Welcome { speaker: 1 }).await;
     let state = liar.state(false, &[]);
     liar.say(state).await;
-    wait(&client, "o servidor falso aparecer", |v| !v.snapshot.servers.is_empty()).await;
+    wait(&client, "the fake server showing up", |v| !v.snapshot.servers.is_empty()).await;
 
     let sent = client.join(&Invite::new(CODE, SECRET, &print).unwrap().text()).unwrap();
     assert_eq!(sent, CODE);
-    // O que sai é só o código curto.
+    // Only the short code goes out.
     liar.hear(|m| match m {
         ClientMsg::JoinServer { invite } => {
             assert_eq!(invite, CODE);
@@ -136,7 +136,7 @@ async fn lure(dir: &Dir) -> (Liar, Client, Vec<u8>) {
     (liar, client, join)
 }
 
-/// Um grupo de chaves que o servidor montou sozinho, com o pedido da vítima dentro.
+/// A key group the server built by itself, with the victim's request inside.
 fn forged_welcome(join: &[u8]) -> Vec<u8> {
     let suite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
     let provider = OpenMlsRustCrypto::default();
@@ -144,7 +144,7 @@ fn forged_welcome(join: &[u8]) -> Vec<u8> {
     let public = key.verifying_key().to_bytes().to_vec();
     let signer = SignatureKeyPair::from_raw(SignatureScheme::ED25519, key.to_bytes().to_vec(), public.clone());
     let credential = CredentialWithKey {
-        credential: BasicCredential::new(b"Servidor".to_vec()).into(),
+        credential: BasicCredential::new(b"Server".to_vec()).into(),
         signature_key: public.into(),
     };
     let config = MlsGroupCreateConfig::builder()
@@ -161,7 +161,7 @@ fn forged_welcome(join: &[u8]) -> Vec<u8> {
         credential,
     )
     .unwrap();
-    // O pedido é o pacote de chaves seguido dos 32 bytes da assinatura do convite.
+    // The request is the key package followed by the 32 bytes of the invite's signature.
     let package = KeyPackageIn::tls_deserialize_exact(&join[..join.len() - 32])
         .unwrap()
         .validate(provider.crypto(), ProtocolVersion::Mls10)
@@ -171,46 +171,47 @@ fn forged_welcome(join: &[u8]) -> Vec<u8> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn grupo_de_chaves_forjado_pelo_servidor() {
-    let dir = Dir::new("forjado");
+async fn a_key_group_forged_by_the_server() {
+    let dir = Dir::new("forged");
     let (mut liar, client, join) = lure(&dir).await;
     let welcome = forged_welcome(&join);
-    let state = liar.state(true, &[(liar.victim, 1, "Bia"), ([9; 32], 2, "Servidor")]);
+    let state = liar.state(true, &[(liar.victim, 1, "Bia"), ([9; 32], 2, "Server")]);
     liar.say(state).await;
     liar.say(ServerMsg::CallWelcome { group: GROUP, welcome }).await;
     liar.hear(|m| matches!(m, ClientMsg::LeaveGroup).then_some(())).await;
-    let view = wait(&client, "aviso", |v| v.notice.is_some()).await;
-    assert!(view.notice.unwrap().contains("não conferiu"));
+    let view = wait(&client, "the notice", |v| v.notice.is_some()).await;
+    assert_eq!(view.notice, Some(Notice::CryptoMismatch));
     assert!(!view.secured);
 
-    // O servidor insiste que ela está no grupo, sem ela ter pedido: não há chamada nem microfone.
+    // The server insists they are in the group without them having asked: no call and no microphone.
     client.clear_notice();
     let state = liar.state(true, &[(liar.victim, 1, "Bia")]);
     liar.say(state).await;
     liar.say(ServerMsg::CallStart { group: GROUP, attempt: 1 }).await;
-    liar.say(ServerMsg::Error("fim".into())).await;
-    let view = wait(&client, "o fim das mensagens", |v| v.notice.as_deref() == Some("fim")).await;
+    liar.say(ServerMsg::Error(Refusal::Internal)).await;
+    let last = Some(Notice::Refused(Refusal::Internal));
+    let view = wait(&client, "the end of the messages", |v| v.notice == last).await;
     assert_eq!(view.snapshot.current_group, None);
     assert!(!view.secured);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn chamada_sem_resposta_e_abandonada() {
-    let dir = Dir::new("parada");
+async fn a_call_that_gets_no_answer_is_given_up() {
+    let dir = Dir::new("silent");
     let (mut liar, client, _join) = lure(&dir).await;
     let state = liar.state(true, &[(liar.victim, 1, "Bia")]);
     liar.say(state).await;
-    // As chaves nunca chegam.
+    // The keys never arrive.
     let gave_up = |m| matches!(m, ClientMsg::LeaveGroup).then_some(());
     liar.hear_within(Duration::from_secs(25), gave_up).await;
-    let view = wait(&client, "aviso", |v| v.notice.is_some()).await;
-    assert!(view.notice.unwrap().contains("não respondeu"));
+    let view = wait(&client, "the notice", |v| v.notice.is_some()).await;
+    assert_eq!(view.notice, Some(Notice::CallNoAnswer));
     assert_eq!(view.snapshot.current_group, None);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn participante_fantasma_e_quadros_sem_cifra() {
-    let dir = Dir::new("fantasma");
+async fn a_ghost_participant_and_unencrypted_frames() {
+    let dir = Dir::new("ghost");
     let (mut liar, client, _join) = lure(&dir).await;
     let me = liar.victim;
     let ghost_key = key(9);
@@ -223,23 +224,23 @@ async fn participante_fantasma_e_quadros_sem_cifra() {
         [&speaker.to_be_bytes()[..], &[0], &seq.to_be_bytes(), &opus].concat()
     };
 
-    // Sem chaves ainda: o servidor diz que a pessoa está na chamada e manda som aberto.
-    let state = liar.state(true, &[(me, 1, "Bia"), (ghost, 9, "Fantasma")]);
+    // No keys yet: the server says the person is in the call and sends sound in the open.
+    let state = liar.state(true, &[(me, 1, "Bia"), (ghost, 9, "Ghost")]);
     liar.say(state).await;
-    wait(&client, "estar no grupo", |v| v.snapshot.current_group == Some(GROUP)).await;
+    wait(&client, "being in the group", |v| v.snapshot.current_group == Some(GROUP)).await;
     assert!(!client.view().secured);
     assert!(!liar.plays(&client, 9, plain(9, 1)).await);
 
-    // A resposta a um pedido antigo não cria chaves.
+    // The answer to an old request creates no keys.
     liar.say(ServerMsg::CallStart { group: GROUP, attempt: 0 }).await;
-    liar.say(ServerMsg::Error("antigo".into())).await;
-    wait(&client, "o aviso", |v| v.notice.as_deref() == Some("antigo")).await;
+    liar.say(ServerMsg::Error(Refusal::Internal)).await;
+    wait(&client, "the notice", |v| v.notice == Some(Notice::Refused(Refusal::Internal))).await;
     assert!(!client.view().secured);
     client.clear_notice();
 
     liar.say(ServerMsg::CallStart { group: GROUP, attempt: 1 }).await;
-    // Alguém sem o convite, apresentado pelo servidor como participante.
-    let (_, forged) = Call::new(&ghost_key, "Fantasma", GROUP, &liar.scope, &[0; 16]).unwrap();
+    // Someone without the invite, presented by the server as a participant.
+    let (_, forged) = Call::new(&ghost_key, "Ghost", GROUP, &liar.scope, &[0; 16]).unwrap();
     let change = ServerMsg::CallChange {
         group: GROUP,
         epoch: 0,
@@ -255,12 +256,12 @@ async fn participante_fantasma_e_quadros_sem_cifra() {
         .await;
     assert_eq!(refused, [ghost]);
     assert!(commit.is_empty() && welcome.is_empty());
-    let view = wait(&client, "chamada cifrada", |v| v.secured).await;
+    let view = wait(&client, "an encrypted call", |v| v.secured).await;
     let listed: Vec<_> = view.snapshot.servers[0].groups[0].participants.iter().map(|p| p.user).collect();
-    assert_eq!(listed, [me], "o fantasma não aparece na lista");
+    assert_eq!(listed, [me], "the ghost is not on the list");
     let friend_speaker = mixer_id(&key(3).verifying_key().to_bytes());
 
-    // Agora entra alguém com o convite, para comparar com o que deve tocar.
+    // Now someone with the invite joins, to compare with what should play.
     let friend_key = key(3);
     let friend = friend_key.verifying_key().to_bytes();
     let (mut call, join) = Call::new(&friend_key, "Caio", GROUP, &liar.scope, &SECRET).unwrap();
@@ -274,9 +275,9 @@ async fn participante_fantasma_e_quadros_sem_cifra() {
         .await;
     liar.say(ServerMsg::CallCommit { group: GROUP, commit, mine: true }).await;
     assert!(call.join(&welcome).unwrap());
-    let state = liar.state(true, &[(me, 1, "Bia"), (friend, 2, "Caio"), (ghost, 9, "Fantasma")]);
+    let state = liar.state(true, &[(me, 1, "Bia"), (friend, 2, "Caio"), (ghost, 9, "Ghost")]);
     liar.say(state).await;
-    let view = wait(&client, "o amigo na lista", |v| v.snapshot.servers[0].groups[0].participants.len() == 2).await;
+    let view = wait(&client, "the friend on the list", |v| v.snapshot.servers[0].groups[0].participants.len() == 2).await;
     assert!(view.secured);
 
     let mut media = Media::default();
@@ -286,17 +287,17 @@ async fn participante_fantasma_e_quadros_sem_cifra() {
         [&2u32.to_be_bytes()[..], &frame].concat()
     };
 
-    assert!(!liar.plays(&client, 9, plain(9, 2)).await, "quadro aberto de um fantasma");
-    assert!(!liar.plays(&client, friend_speaker, plain(2, 3)).await, "quadro aberto em nome de quem está");
+    assert!(!liar.plays(&client, 9, plain(9, 2)).await, "an open frame from a ghost");
+    assert!(!liar.plays(&client, friend_speaker, plain(2, 3)).await, "an open frame in the name of someone present");
     let mut altered = sealed(4);
     *altered.last_mut().unwrap() ^= 1;
-    assert!(!liar.plays(&client, friend_speaker, altered).await, "quadro alterado");
+    assert!(!liar.plays(&client, friend_speaker, altered).await, "an altered frame");
     let real = sealed(5);
-    assert!(liar.plays(&client, friend_speaker, real.clone()).await, "o quadro verdadeiro toca");
+    assert!(liar.plays(&client, friend_speaker, real.clone()).await, "the real frame plays");
 
-    // Uma troca vazia não faz o app esquecer o que já tocou.
+    // An empty change does not make the app forget what it has played.
     sleep(Duration::from_millis(300)).await;
     liar.say(ServerMsg::CallChange { group: GROUP, epoch: 2, add: vec![], remove: vec![] }).await;
     liar.hear(|m| matches!(m, ClientMsg::CallCommit { .. }).then_some(())).await;
-    assert!(!liar.plays(&client, friend_speaker, real).await, "quadro repetido");
+    assert!(!liar.plays(&client, friend_speaker, real).await, "a repeated frame");
 }

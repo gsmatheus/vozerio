@@ -1,4 +1,4 @@
-//! Conexão QUIC com o servidor e verificação do certificado.
+//! QUIC connection to the server and certificate check.
 
 use anyhow::{Context, Result, anyhow};
 use ed25519_dalek::{Signer, SigningKey};
@@ -22,26 +22,50 @@ pub struct Link {
     pub send: SendStream,
     pub recv: RecvStream,
     pub speaker: SpeakerId,
-    /// Impressão digital do certificado, para memorizar na primeira conexão.
+    /// Certificate fingerprint, to remember on the first connection.
     pub fingerprint: String,
 }
 
+/// Why the connection stopped. The app words it in the person's language.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Failure {
+    /// The same ID logged in from another window or computer.
+    Replaced,
+    Refused(Refusal),
+    VersionMismatch,
+    UnexpectedReply,
+    InvalidAddress,
+    InvalidPort(String),
+    AddressNotFound(String),
+    NoAnswer,
+    CannotConnect,
+}
+
+/// For the log; the app has its own translated text.
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self, f)
+    }
+}
+
+impl std::error::Error for Failure {}
+
 #[derive(Debug)]
 pub enum ConnectError {
-    /// Tentar de novo não resolve.
-    Fatal(String),
-    /// O certificado não é o memorizado: impressões digitais de antes e de agora.
+    /// Trying again does not help.
+    Fatal(Failure),
+    /// The certificate is not the remembered one: fingerprints before and now.
     Changed { known: String, seen: String },
-    Retry(String),
+    Retry(anyhow::Error),
 }
 
 impl<E: Into<anyhow::Error>> From<E> for ConnectError {
     fn from(e: E) -> Self {
-        Self::Retry(format!("{:#}", e.into()))
+        Self::Retry(e.into())
     }
 }
 
-/// `known` é a impressão digital vista antes neste endereço; `None` aceita e devolve a atual.
+/// `known` is the fingerprint seen before at this address; `None` accepts and returns the current one.
 pub async fn connect(
     server: &str,
     key: &SigningKey,
@@ -60,14 +84,14 @@ pub async fn connect(
     Ok(Link { conn, send, recv, speaker, fingerprint })
 }
 
-/// Abre a conexão criptografada, ainda sem dizer quem é.
+/// Opens the encrypted connection, without saying who you are yet.
 pub async fn open(server: &str, known: Option<&str>) -> Result<(Connection, String), ConnectError> {
-    let (host, port) = split_address(server).map_err(|e| ConnectError::Fatal(e.to_string()))?;
+    let (host, port) = split_address(server).map_err(ConnectError::Fatal)?;
     let addr = tokio::net::lookup_host((host.as_str(), port))
         .await
-        .with_context(|| format!("Endereço não encontrado: {host}"))?
+        .with_context(|| Failure::AddressNotFound(host.clone()))?
         .next()
-        .with_context(|| format!("Endereço não encontrado: {host}"))?;
+        .with_context(|| Failure::AddressNotFound(host.clone()))?;
 
     let pin = Arc::new(Pin {
         known: known.map(str::to_owned),
@@ -87,17 +111,17 @@ pub async fn open(server: &str, known: Option<&str>) -> Result<(Connection, Stri
     {
         return Err(ConnectError::Changed { known: known.to_owned(), seen: seen.clone() });
     }
-    let conn = result.map_err(|_| anyhow!("O servidor não respondeu."))?.context("Não foi possível conectar")?;
-    let fingerprint = seen.context("servidor sem certificado")?;
+    let conn = result.map_err(|_| Failure::NoAnswer)?.context(Failure::CannotConnect)?;
+    let fingerprint = seen.context("server without a certificate")?;
 
     Ok((conn, fingerprint))
 }
 
-/// Bytes únicos desta conexão, conhecidos só pelas duas pontas. Assiná-los prova a posse da chave.
+/// Bytes unique to this connection, known only to both ends. Signing them proves ownership of the key.
 pub fn session_proof(conn: &Connection, user: &UserId) -> Result<[u8; 32]> {
     let mut proof = [0; 32];
     conn.export_keying_material(&mut proof, AUTH_LABEL, user)
-        .map_err(|_| anyhow!("Falha ao preparar a sessão."))?;
+        .map_err(|_| anyhow!("could not prepare the session"))?;
     Ok(proof)
 }
 
@@ -109,22 +133,23 @@ pub async fn login(
     write_msg(&mut send, hello).await?;
     let reply = tokio::time::timeout(Duration::from_secs(8), read_msg(&mut recv, MAX_SERVER_MSG))
         .await
-        .map_err(|_| anyhow!("O servidor não respondeu."))??;
+        .map_err(|_| Failure::NoAnswer)??;
     match reply {
         ServerMsg::Welcome { speaker } => Ok((send, recv, speaker)),
-        ServerMsg::Rejected(reason) => Err(ConnectError::Fatal(reason)),
-        _ => Err(ConnectError::Fatal("Resposta inesperada do servidor.".into())),
+        ServerMsg::Rejected(_) => Err(ConnectError::Fatal(Failure::VersionMismatch)),
+        ServerMsg::Refused(reason) => Err(ConnectError::Fatal(Failure::Refused(reason))),
+        _ => Err(ConnectError::Fatal(Failure::UnexpectedReply)),
     }
 }
 
-// `ring` compila sem dependências extras em todos os sistemas; o aviso é só sobre pós-quântico.
+// `ring` builds without extra dependencies on every system; the warning is only about post-quantum.
 #[allow(deprecated)]
 fn crypto_provider() -> CryptoProvider {
     rustls::crypto::ring::default_provider()
 }
 
-/// Aceita `host`, `host:porta`, IPv6 puro e `[ipv6]:porta`.
-pub fn split_address(input: &str) -> Result<(String, u16)> {
+/// Accepts `host`, `host:port`, bare IPv6 and `[ipv6]:port`.
+pub fn split_address(input: &str) -> Result<(String, u16), Failure> {
     let input = input.trim();
     if let Ok(addr) = input.parse::<SocketAddr>() {
         return Ok((addr.ip().to_string(), addr.port()));
@@ -133,11 +158,11 @@ pub fn split_address(input: &str) -> Result<(String, u16)> {
         return Ok((ip.to_string(), DEFAULT_PORT));
     }
     let (host, port) = match input.rsplit_once(':') {
-        Some((host, port)) => (host, port.parse().map_err(|_| anyhow!("Porta inválida: {port}"))?),
+        Some((host, port)) => (host, port.parse().map_err(|_| Failure::InvalidPort(port.to_owned()))?),
         None => (input, DEFAULT_PORT),
     };
     if host.is_empty() || host.contains(|c: char| c.is_whitespace() || c == '/' || c == ':') {
-        return Err(anyhow!("Endereço do servidor inválido."));
+        return Err(Failure::InvalidAddress);
     }
     Ok((host.to_owned(), port))
 }
@@ -149,7 +174,7 @@ fn client_config(pin: Arc<Pin>) -> Result<quinn::ClientConfig> {
         .with_custom_certificate_verifier(pin)
         .with_no_client_auth();
     tls.alpn_protocols = vec![ALPN.to_vec()];
-    // Sem retomada: toda conexão mostra o certificado e é conferida.
+    // No resumption: every connection shows the certificate and is checked.
     tls.resumption = rustls::client::Resumption::disabled();
     let mut config =
         quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(tls)?));
@@ -162,7 +187,7 @@ fn client_config(pin: Arc<Pin>) -> Result<quinn::ClientConfig> {
     Ok(config)
 }
 
-/// Confia no certificado visto na primeira conexão e exige o mesmo nas seguintes, como o SSH.
+/// Trusts the certificate seen on the first connection and demands the same afterwards, like SSH.
 #[derive(Debug)]
 struct Pin {
     known: Option<String>,
@@ -195,7 +220,7 @@ impl ServerCertVerifier for Pin {
         _cert: &CertificateDer<'_>,
         _dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Err(rustls::Error::General("TLS 1.2 não é aceito".into()))
+        Err(rustls::Error::General("TLS 1.2 is not accepted".into()))
     }
 
     fn verify_tls13_signature(
@@ -217,14 +242,14 @@ mod tests {
     use super::split_address;
 
     #[test]
-    fn enderecos() {
+    fn addresses() {
         let ok = |s: &str| split_address(s).unwrap();
-        assert_eq!(ok("exemplo.com"), ("exemplo.com".into(), 4720));
-        assert_eq!(ok(" exemplo.com:99 "), ("exemplo.com".into(), 99));
+        assert_eq!(ok("example.com"), ("example.com".into(), 4720));
+        assert_eq!(ok(" example.com:99 "), ("example.com".into(), 99));
         assert_eq!(ok("10.0.0.1:5"), ("10.0.0.1".into(), 5));
         assert_eq!(ok("::1"), ("::1".into(), 4720));
         assert_eq!(ok("[::1]:7"), ("::1".into(), 7));
-        for bad in ["", ":4720", "a b", "host:porta", "http://x"] {
+        for bad in ["", ":4720", "a b", "host:port", "http://x"] {
             assert!(split_address(bad).is_err(), "{bad}");
         }
     }

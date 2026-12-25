@@ -1,4 +1,4 @@
-# Servidor do Vozerio. O banco SQLite e o certificado ficam em /data: monte um volume lá.
+# Vozerio server. The SQLite database and the certificate live in /data: mount a volume there.
 FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY . .

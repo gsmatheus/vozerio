@@ -3,10 +3,10 @@ use std::{net::SocketAddr, path::PathBuf};
 use vozerio_protocol::DEFAULT_PORT;
 use vozerio_server::{Config, Limits, Server};
 
-const HELP: &str = "Uso: vozerio-server [--bind ENDEREÇO:PORTA] [--data PASTA]
+const HELP: &str = "Usage: vozerio-server [--bind ADDRESS:PORT] [--data FOLDER]
 
-  --bind   Endereço UDP (padrão: 0.0.0.0:4720)
-  --data   Pasta do banco de dados e do certificado (padrão: ./data)";
+  --bind   UDP address (default: 0.0.0.0:4720)
+  --data   Folder for the database and the certificate (default: ./data)";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -25,24 +25,24 @@ async fn main() -> Result<()> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--bind" => {
-                config.bind = args.next().context("--bind precisa de um valor")?.parse().context("--bind inválido")?
+                config.bind = args.next().context("--bind needs a value")?.parse().context("invalid --bind")?
             }
-            "--data" => config.data_dir = args.next().context("--data precisa de um valor")?.into(),
+            "--data" => config.data_dir = args.next().context("--data needs a value")?.into(),
             "-h" | "--help" => {
                 println!("{HELP}");
                 return Ok(());
             }
-            other => bail!("opção desconhecida: {other}\n\n{HELP}"),
+            other => bail!("unknown option: {other}\n\n{HELP}"),
         }
     }
 
     let server = Server::bind(config)?;
-    tracing::info!("Vozerio ouvindo em {} (UDP)", server.local_addr()?);
+    tracing::info!("Vozerio listening on {} (UDP)", server.local_addr()?);
     server.run(stop_signal()).await;
     Ok(())
 }
 
-/// Ctrl+C ou o SIGTERM enviado por systemd e Docker.
+/// Ctrl+C or the SIGTERM sent by systemd and Docker.
 async fn stop_signal() {
     #[cfg(unix)]
     {

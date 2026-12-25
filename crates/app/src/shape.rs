@@ -1,15 +1,15 @@
-//! A forma da voz: cada pessoa é uma das nove formas do Figma, com a sua cor.
+//! The voice shape: each person is one of the nine Figma shapes, with its own color.
 //!
-//! Vazada, microfone fechado; cheia, aberto; com ecos que crescem e voltam, falando.
+//! Hollow means microphone closed; filled, open; with echoes that swell and recede, speaking.
 
 use crate::{outlines::OUTLINES, theme::*};
 use eframe::egui::{Color32, Id, Mesh, Painter, Pos2, Rect, Shape, Stroke, Ui, Vec2, pos2, vec2};
 use std::time::Duration;
 
-/// Lado da caixa em que os contornos foram desenhados.
+/// Side of the box the outlines were drawn in.
 const BOX: f32 = 124.0;
 
-/// Espera e duração, em milissegundos, do vaivém de cada forma no protótipo.
+/// Delay and duration, in milliseconds, of each shape's back-and-forth in the prototype.
 const BEAT: [(f32, f32); 9] = [
     (80.0, 420.0),
     (140.0, 490.0),
@@ -26,11 +26,11 @@ const BEAT: [(f32, f32); 9] = [
 pub struct Voice {
     pub closed: bool,
     pub speaking: bool,
-    /// Volume de 0 a 1, quando dá para ouvir a pessoa; sem ele, os ecos seguem o vaivém do desenho.
+    /// Volume from 0 to 1, when the person can be heard; without it, echoes follow the design's beat.
     pub level: Option<f32>,
 }
 
-/// O mesmo ID dá sempre a mesma forma, em qualquer computador.
+/// The same ID always gives the same shape, on any computer.
 pub fn of(user: &[u8]) -> usize {
     #[cfg(feature = "demo")]
     if let [n, rest @ ..] = user
@@ -38,7 +38,7 @@ pub fn of(user: &[u8]) -> usize {
     {
         return *n as usize % OUTLINES.len();
     }
-    // FNV-1a, com os bits finais misturados.
+    // FNV-1a, with the final bits mixed.
     let mut h = user.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
         (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
     });
@@ -46,15 +46,15 @@ pub fn of(user: &[u8]) -> usize {
     ((h >> 32) % OUTLINES.len() as u64) as usize
 }
 
-/// Desenha a forma numa caixa de lado `size` centrada em `center`.
+/// Draws the shape in a box of side `size` centered on `center`.
 pub fn paint(ui: &Ui, id: Id, center: Pos2, size: f32, shape: usize, voice: Voice) {
     if !ui.clip_rect().expand(size).contains(center) {
         return;
     }
     let ctx = ui.ctx();
-    let amp = ctx.animate_bool_with_time(id.with("falando"), voice.speaking && !voice.closed, 0.2);
-    // Abrir e fechar o microfone troca o cheio pelo vazado aos poucos.
-    let open = ctx.animate_bool_with_time(id.with("aberto"), !voice.closed, 0.15);
+    let amp = ctx.animate_bool_with_time(id.with("speaking"), voice.speaking && !voice.closed, 0.2);
+    // Opening and closing the microphone crossfades between filled and hollow.
+    let open = ctx.animate_bool_with_time(id.with("open"), !voice.closed, 0.15);
     let painter = ui.painter();
     let k = size / BOX;
     let outline = &OUTLINES[shape];
@@ -62,7 +62,7 @@ pub fn paint(ui: &Ui, id: Id, center: Pos2, size: f32, shape: usize, voice: Voic
         outline.iter().map(|[x, y]| center + (vec2(*x, *y) - Vec2::splat(BOX / 2.0)) * k).collect();
     if open < 1.0 {
         let width = (4.0 * k).max(1.0);
-        // O traço do desenho é por dentro do contorno.
+        // The design's stroke sits inside the outline.
         let inner = offset(&points, -width / 2.0);
         let color = pal(ctx).soft.gamma_multiply(1.0 - open);
         painter.add(Shape::closed_line(inner, Stroke::new(width, color)));
@@ -79,7 +79,7 @@ pub fn paint(ui: &Ui, id: Id, center: Pos2, size: f32, shape: usize, voice: Voic
             None => beat(shape, ctx.input(|i| i.time)),
         };
         let lerp = |a: f32, b: f32| a + (b - a) * beat;
-        // O eco de fora primeiro.
+        // Outer echo first.
         for (extra, alpha) in [(lerp(0.08, 0.52), 0.2), (lerp(0.04, 0.26), 0.3)] {
             let echo = scaled(&points, middle, 1.0 + extra * amp);
             fill(painter, &echo, middle, color.gamma_multiply(alpha * amp));
@@ -90,7 +90,7 @@ pub fn paint(ui: &Ui, id: Id, center: Pos2, size: f32, shape: usize, voice: Voic
     fill(painter, &scaled(&points, middle, grown), middle, color);
 }
 
-/// Vaivém entre "Falando" (0) e "Falando alto" (1).
+/// Swings between "Falando" (speaking, 0) and "Falando alto" (speaking loudly, 1).
 fn beat(shape: usize, seconds: f64) -> f32 {
     let (wait, travel) = BEAT[shape % BEAT.len()];
     let period = wait + travel + 50.0 + travel;
@@ -113,7 +113,7 @@ fn bounds(points: &[Pos2]) -> Rect {
     })
 }
 
-/// Direção para fora do contorno em cada ponto.
+/// Outward direction of the outline at each point.
 fn normals(points: &[Pos2]) -> Vec<Vec2> {
     let n = points.len();
     let area: f32 = (0..n).map(|i| points[i].to_vec2()).zip((0..n).map(|i| points[(i + 1) % n].to_vec2()))
@@ -132,7 +132,7 @@ fn offset(points: &[Pos2], by: f32) -> Vec<Pos2> {
     points.iter().zip(normals(points)).map(|(p, n)| *p + n * by).collect()
 }
 
-/// Preenche um contorno visível por inteiro a partir do meio, com a borda suavizada.
+/// Fills an outline that is fully visible from its middle, with a feathered edge.
 fn fill(painter: &Painter, points: &[Pos2], middle: Pos2, color: Color32) {
     let feather = 0.5 / painter.pixels_per_point();
     let n = points.len() as u32;
@@ -157,15 +157,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn forma_depende_so_do_id() {
+    fn shape_depends_only_on_the_id() {
         assert_eq!(of(&[7; 32]), of(&[7; 32]));
         let used: std::collections::BTreeSet<_> = (1..=200u8).map(|n| of(&[n; 32])).collect();
-        assert_eq!(used.len(), OUTLINES.len(), "todas as formas são usadas");
+        assert_eq!(used.len(), OUTLINES.len(), "every shape is used");
     }
 
-    /// O preenchimento parte do meio, então cada lado precisa ser visto de lá no mesmo sentido.
+    /// The fill starts at the middle, so every edge must wind the same way as seen from there.
     #[test]
-    fn contornos_vistos_do_meio() {
+    fn outlines_seen_from_the_middle() {
         for outline in OUTLINES {
             let points: Vec<Pos2> = outline.iter().map(|[x, y]| pos2(*x, *y)).collect();
             let middle = bounds(&points).center();
@@ -180,7 +180,7 @@ mod tests {
     }
 
     #[test]
-    fn vaivem_fica_entre_zero_e_um() {
+    fn beat_stays_between_zero_and_one() {
         for shape in 0..9 {
             for ms in 0..3000 {
                 assert!((0.0..=1.0).contains(&beat(shape, f64::from(ms) / 1000.0)));

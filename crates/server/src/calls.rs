@@ -1,18 +1,18 @@
-//! Quem está nas chaves de cada chamada. O servidor não as conhece: só diz a quem já está nelas
-//! quem entrou e quem saiu, e repassa o resultado na mesma ordem para todos.
+//! Who holds the keys of each call. The server doesn't know them: it only tells those who already
+//! do who joined and who left, and relays the result to everyone in the same order.
 
 use std::time::{Duration, Instant};
 use vozerio_protocol::{GroupId, Joiner, ServerMsg, SpeakerId, UserId};
 
-/// Mensagens a entregar, cada uma ao seu destino.
+/// Messages to deliver, each to its destination.
 pub type Outbox = Vec<(SpeakerId, ServerMsg)>;
 
 pub struct Call {
     pub since: Instant,
-    /// Quem está nas chaves, na ordem em que entrou; a primeira pessoa faz as trocas.
+    /// Who holds the keys, in joining order; the first person makes the changes.
     keyed: Vec<(SpeakerId, UserId)>,
     waiting: Vec<Waiting>,
-    /// Quem saiu e ainda está nas chaves.
+    /// Who left and still holds the keys.
     gone: Vec<UserId>,
     epoch: u64,
     asked: Option<Asked>,
@@ -23,13 +23,13 @@ struct Waiting {
     speaker: SpeakerId,
     user: UserId,
     join: Vec<u8>,
-    /// Distingue um pedido novo de um antigo da mesma pessoa.
+    /// Tells a new request from an old one by the same person.
     ticket: u64,
-    /// O número que a pessoa deu ao pedido.
+    /// The number the person gave the request.
     attempt: u32,
 }
 
-/// Troca de chaves pedida e ainda sem resposta.
+/// Key change requested and not yet answered.
 struct Asked {
     at: Instant,
     committer: SpeakerId,
@@ -59,7 +59,7 @@ impl Call {
         self.keyed.is_empty() && self.waiting.is_empty()
     }
 
-    /// Tira quem não está mais no grupo; `inside` diz quem está.
+    /// Removes those no longer in the group; `inside` says who is.
     pub fn retain(&mut self, inside: impl Fn(SpeakerId) -> bool) {
         let gone = &mut self.gone;
         self.keyed.retain(|(speaker, user)| {
@@ -76,8 +76,8 @@ impl Call {
         }
     }
 
-    /// Sem ninguém nas chaves, a primeira pessoa da fila as cria. Depois, pede a ela a troca que
-    /// estiver faltando, uma de cada vez.
+    /// With nobody holding keys, the first person in line creates them. Then asks that person for
+    /// whatever change is pending, one at a time.
     pub fn advance(&mut self, group: GroupId, out: &mut Outbox) {
         if self.keyed.is_empty() && !self.waiting.is_empty() {
             let first = self.waiting.remove(0);
@@ -98,8 +98,8 @@ impl Call {
         self.asked = Some(Asked { at: Instant::now(), committer, add, remove });
     }
 
-    /// Resposta de quem ficou de fazer a troca. Devolve quem não foi aceito. `commit` vazio quer
-    /// dizer que não havia o que mudar.
+    /// Answer from whoever was to make the change. Returns who was not accepted. An empty `commit`
+    /// means there was nothing to change.
     #[allow(clippy::too_many_arguments)]
     pub fn answer(
         &mut self,
@@ -133,7 +133,7 @@ impl Call {
                         self.keyed.push((to, user));
                         out.push((to, ServerMsg::CallWelcome { group, welcome: welcome.clone() }));
                     }
-                    // Saiu antes de a troca chegar: entrou nas chaves e precisa sair delas.
+                    // Left before the change arrived: got into the keys and must be taken out.
                     None => self.gone.push(user),
                 }
             } else if let Some(i) = place {
@@ -144,7 +144,7 @@ impl Call {
         rejected
     }
 
-    /// Quem devia ter respondido há mais tempo que isto.
+    /// Who should have answered longer ago than this.
     pub fn stalled(&self, timeout: Duration) -> Option<SpeakerId> {
         self.asked.as_ref().filter(|a| a.at.elapsed() > timeout).map(|a| a.committer)
     }

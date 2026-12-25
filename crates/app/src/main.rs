@@ -2,6 +2,7 @@
 
 #[cfg(feature = "demo")]
 mod demo;
+mod i18n;
 mod logging;
 mod outlines;
 mod screens;
@@ -15,26 +16,28 @@ use std::process::ExitCode;
 use eframe::egui;
 use vozerio_client_core::{Client, Profile};
 
-/// No Windows, pede o desenho por DirectX. O app liga sozinho se o OpenGL não abrir.
+/// On Windows, asks for drawing through DirectX. The app turns it on by itself if OpenGL does not open.
 const DIRECTX: &str = "VOZERIO_DIRECTX";
 
 fn main() -> ExitCode {
     let directx = cfg!(windows) && std::env::var_os(DIRECTX).is_some();
-    // Reaberto para tentar o DirectX, o registro continua o da primeira tentativa.
+    // Errors that happen before the window opens are shown in the chosen language too.
+    i18n::set(Profile::saved_language());
+    // Reopened to try DirectX, the log goes on from the first attempt.
     logging::start(directx);
     match open(directx) {
         Ok(()) => {
-            tracing::info!("encerrado");
+            tracing::info!("closed");
             ExitCode::SUCCESS
         }
         Err(e) => {
-            // Sem OpenGL 2 (máquina virtual, acesso remoto, sem driver de vídeo), tenta DirectX num
-            // processo novo: o laço de eventos do sistema não foi feito para recomeçar no mesmo.
+            // Without OpenGL 2 (virtual machine, remote access, no video driver), try DirectX in a new
+            // process: the system event loop was not made to start over in the same one.
             if cfg!(windows) && !directx && !matches!(e, eframe::Error::AppCreation(_)) {
-                tracing::warn!("OpenGL não abriu: {e}. Reabrindo com DirectX.");
+                tracing::warn!("OpenGL did not open: {e}. Reopening with DirectX.");
                 match reopen() {
                     Ok(()) => return ExitCode::SUCCESS,
-                    Err(e) => tracing::warn!("reabrindo: {e}"),
+                    Err(e) => tracing::warn!("reopening: {e}"),
                 }
             }
             logging::fatal(&e.to_string());
@@ -62,15 +65,15 @@ fn open(directx: bool) -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Vozerio")
             .with_app_id("vozerio")
-            // O topo, as bordas e os cantos redondos fazem parte do desenho.
+            // The top, the borders and the round corners are part of the design.
             .with_decorations(false)
-            // Com DirectX a janela não fica transparente: os cantos saem retos.
+            // With DirectX the window is not transparent: the corners come out square.
             .with_transparent(!directx)
             .with_inner_size(theme::DESIGN)
             .with_min_inner_size(theme::SMALLEST),
         ..Default::default()
     };
-    tracing::info!("abrindo a janela com {:?}", options.renderer);
+    tracing::info!("opening the window with {:?}", options.renderer);
     eframe::run_native(
         "vozerio",
         options,
