@@ -8,7 +8,20 @@ vozerio-client-core.workspace = true
 vozerio-protocol.workspace = true
 anyhow.workspace = true
 tracing-subscriber.workspace = true
-eframe = "0.38"
+# OpenGL (glow) em vez do padrão (wgpu): só com ele a janela fica transparente no X11, para os cantos
+# redondos e a janela mini.
+eframe = { version = "0.38", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "links",
+    "system_fonts",
+    "wayland",
+    "x11",
+] }
+# Sem os padrões do eframe, o winit precisa dos dele de volta (Wayland carregado só na hora).
+winit = "0.30"
 egui_extras = { version = "0.38", default-features = false, features = ["svg"] }
 
 [features]

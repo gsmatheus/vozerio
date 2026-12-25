@@ -59,6 +59,8 @@ pub struct AudioShared {
     seq: AtomicU32,
     last_sent: Mutex<Option<Instant>>,
     speaking: Mutex<HashMap<SpeakerId, Instant>>,
+    /// Volume de cada pessoa no quadro que está tocando.
+    voice_levels: Mutex<HashMap<SpeakerId, f32>>,
     history: Mutex<VecDeque<f32>>,
     mic_problem: Mutex<Option<Problem>>,
     output_problem: Mutex<Option<Problem>>,
@@ -99,6 +101,11 @@ impl AudioShared {
 
     pub fn output_problem(&self) -> Option<Problem> {
         *self.output_problem.lock().unwrap()
+    }
+
+    /// Volume da voz de outra pessoa do grupo, na mesma escala de `level`.
+    pub fn voice_level(&self, speaker: SpeakerId) -> Option<f32> {
+        self.voice_levels.lock().unwrap().get(&speaker).copied()
     }
 
     /// Ninguém ouve a pessoa: por escolha dela ou por falta de microfone.
@@ -163,10 +170,15 @@ impl Engine {
                 if let Some(output) = &mut devices.output {
                     output.fill(&mut mixer);
                 }
+                let mut levels = shared.voice_levels.lock().unwrap();
+                levels.clear();
+                levels.extend(mixer.voices.iter().map(|(id, v)| (*id, v.level)));
+                drop(levels);
                 std::thread::sleep(Duration::from_millis(4));
             }
             shared.level.store(0, Relaxed);
             shared.history.lock().unwrap().clear();
+            shared.voice_levels.lock().unwrap().clear();
             *shared.mic_problem.lock().unwrap() = None;
             *shared.output_problem.lock().unwrap() = None;
         })?;
@@ -225,7 +237,7 @@ impl Capture {
     }
 
     fn frame(&mut self, frame: &[f32], shared: &AudioShared, send: &impl Fn(Bytes)) {
-        let level = (frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32).sqrt();
+        let level = rms(frame);
         shared.push_level(level);
 
         let now = Instant::now();
@@ -263,6 +275,7 @@ struct Voice {
     jitter: Jitter,
     decoder: Decoder,
     last: Instant,
+    level: f32,
 }
 
 #[derive(Default)]
@@ -288,6 +301,7 @@ impl Mixer {
                 jitter: Jitter::default(),
                 decoder: Decoder::new(SAMPLE_RATE, Channels::Mono).ok()?,
                 last: Instant::now(),
+                level: 0.0,
             }),
         };
         voice.last = Instant::now();
@@ -313,13 +327,17 @@ impl Mixer {
         for voice in self.voices.values_mut() {
             let mut pcm = [0.0; FRAME_SAMPLES];
             let decoded = match voice.jitter.pop() {
-                Playout::Silence => continue,
+                Playout::Silence => {
+                    voice.level = 0.0;
+                    continue;
+                }
                 Playout::Frame(data) => voice.decoder.decode_float(&data, &mut pcm, false),
                 Playout::Lost { next: Some(next) } => voice.decoder.decode_float(&next, &mut pcm, true),
                 Playout::Lost { next: None } => voice.decoder.decode_float(&[], &mut pcm, false),
             };
             // Um quadro corrompido vira silêncio.
             if decoded.is_ok() {
+                voice.level = rms(&pcm);
                 mix.iter_mut().zip(pcm).for_each(|(m, s)| *m += s);
             }
         }
@@ -332,6 +350,10 @@ impl Mixer {
         }
         mix.map(|s| s.clamp(-1.0, 1.0))
     }
+}
+
+fn rms(frame: &[f32]) -> f32 {
+    (frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32).sqrt()
 }
 
 /// Som de teste: duas notas curtas que somem aos poucos.

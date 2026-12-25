@@ -1,118 +1,123 @@
-//! Criar servidor e as telas que seguem a mesma ideia: uma pergunta na janela inteira.
+//! Criar ou entrar, grupo novo e as perguntas antes de apagar.
 
+use super::{column, title_top};
 use crate::{
     theme::*,
-    ui::{App, Confirm, Screen},
+    ui::{App, Confirm, Layout, Screen},
     widgets::*,
 };
-use eframe::egui::{Color32, Rect, Ui, pos2, vec2};
+use eframe::egui::{Align, CornerRadius, Rect, Ui, pos2, vec2};
 use vozerio_client_core::View;
-use vozerio_protocol::{ClientMsg, MAX_NAME_CHARS, ServerColor, ServerId, clean_name};
+use vozerio_protocol::{ClientMsg, MAX_NAME_CHARS, ServerId, clean_name};
 
-struct Question<'a> {
-    fill: Color32,
-    ask: &'a str,
-    hint: &'a str,
-    note: &'a str,
-    action: &'a str,
-    limit: usize,
+/// Campo grande com o botão dentro.
+pub(super) struct Big<'a> {
+    pub id: &'a str,
+    pub label: &'a str,
+    pub hint: &'a str,
+    pub limit: usize,
+    pub focus: bool,
+    pub action: &'a str,
+    pub kind: Kind,
 }
 
-/// Pergunta com resposta em tamanho de título. Devolve (voltar, confirmar).
-fn question(ui: &mut Ui, value: &mut String, opened: bool, q: &Question) -> (bool, bool) {
-    let full = ui.max_rect();
-    ui.painter().rect_filled(full, 0, q.fill);
-    let left = back(ui, "Voltar");
-    let ask = BODY.paint(ui, full.min + vec2(40.0, 150.0), q.ask, INK);
+/// Devolve `true` no Enter ou no clique do botão.
+pub(super) fn big_field(ui: &mut Ui, rect: Rect, value: &mut String, big: &Big) -> bool {
+    let p = pal(ui.ctx());
+    ui.painter().rect_filled(rect, CornerRadius::same(18), p.ground);
+    let width = button_width(ui, big.action);
+    let button = Rect::from_min_size(pos2(rect.right() - 8.0 - width, rect.top() + 8.0), vec2(width, BUTTON));
+    let text = Rect::from_min_max(
+        pos2(rect.left() + 20.0, rect.top() + 16.0),
+        pos2(button.left() - 12.0, rect.top() + 16.0 + HEAD.line_height()),
+    );
     let spec = FieldSpec {
-        id: q.ask,
-        label: q.ask,
-        hint: q.hint,
-        width: full.width() - 80.0,
-        limit: q.limit,
-        focus: opened,
+        id: big.id,
+        label: big.label,
+        hint: big.hint,
+        limit: big.limit,
+        focus: big.focus,
+        align: Align::Min,
     };
-    let field = giant_field(ui, pos2(ask.left(), ask.bottom() + 24.0), value, &spec);
-    let note = BODY.paint(ui, pos2(ask.left(), field.rect.bottom() + 24.0), q.note, INK);
-    let ready = !value.trim().is_empty();
-    let at = pos2(ask.left(), note.bottom() + 24.0);
-    let done = ui.add_enabled_ui(ready, |ui| button(ui, at, q.action, Kind::Full)).inner;
-    (left, ready && (done.clicked() || field.submitted))
+    let entered = edit(ui, text, value, HEAD, &spec);
+    button_in(ui, button, big.action, big.kind).clicked() || entered
 }
 
 impl App {
-    pub fn new_server(&mut self, ui: &mut Ui, view: &View) {
-        let q = Question {
-            fill: color(self.color),
-            ask: "Como vai se chamar?",
+    pub fn create_or_join(&mut self, ui: &mut Ui, layout: Layout, view: &View) {
+        let p = pal(ui.ctx());
+        let col = column(layout);
+        let top = title_top(layout);
+        let (x, width) = (col.left(), col.width());
+        TITLE.paint(ui, pos2(x, top), "Criar ou entrar", p.ink, width);
+
+        SMALL.paint(ui, pos2(x, top + 66.0), "Nome do servidor novo", p.soft, width);
+        let field = Rect::from_min_size(pos2(x, top + 96.0), vec2(width, 60.0));
+        let create = Big {
+            id: "nome do servidor",
+            label: "Nome do servidor novo",
             hint: "Os de Sempre",
-            note: "Ele já nasce com o grupo Geral. Os outros você cria depois.",
-            action: "Criar servidor",
             limit: MAX_NAME_CHARS,
+            focus: self.opened,
+            action: "Criar",
+            kind: Kind::Full,
         };
-        let (left, done) = question(ui, &mut self.server_name, self.opened, &q);
-        if left {
-            return self.go(Screen::Home);
-        }
-        if done {
+        if big_field(ui, field, &mut self.server_name, &create) {
             self.create_server(view);
         }
 
-        let full = ui.max_rect();
-        let top = full.bottom() - 196.0;
-        BODY.paint(ui, pos2(full.left() + 40.0, top - 44.0), "Escolha a cor", INK);
-        let width = full.width() / ServerColor::ALL.len() as f32;
-        for (i, option) in ServerColor::ALL.into_iter().enumerate() {
-            let min = pos2(full.left() + i as f32 * width, top);
-            let swatch = Rect::from_min_max(min, pos2(min.x + width, full.bottom()));
-            let pick = clickable(ui, swatch, ("cor", i), color_name(option));
-            ui.painter().rect_filled(swatch, 0, color(option));
-            let x = min.x + if i == 0 { 40.0 } else { 24.0 };
-            let name = GROUP.paint(ui, pos2(x, top + 24.0), color_name(option), INK);
-            if pick.hovered() || pick.has_focus() {
-                ui.painter().hline(name.x_range(), name.bottom() - 2.0, (2.0, INK));
-            }
-            if option == self.color {
-                SMALL.paint(ui, pos2(x, top + 60.0), "Escolhida", INK);
-            }
-            if pick.clicked() {
-                self.color = option;
-            }
-        }
-    }
-
-    pub fn join(&mut self, ui: &mut Ui, view: &View) {
-        let q = Question {
-            fill: color(ServerColor::Ceu),
-            ask: "Qual é o código do convite?",
-            hint: "K7QF2 MXR9T",
-            note: "Cole o código que mandaram para você.",
-            action: "Entrar no servidor",
+        SMALL.paint(ui, pos2(x, top + 184.0), "Código do convite", p.soft, width);
+        let field = Rect::from_min_size(pos2(x, top + 214.0), vec2(width, 60.0));
+        let join = Big {
+            id: "convite",
+            label: "Código do convite",
+            hint: "Cole aqui",
             limit: 20,
+            focus: false,
+            action: "Entrar",
+            kind: Kind::Paper,
         };
-        let (left, done) = question(ui, &mut self.invite, self.opened, &q);
+        let before = self.invite.clone();
+        let entered = big_field(ui, field, &mut self.invite, &join);
         self.invite = self.invite.to_uppercase();
-        if left {
-            self.go(Screen::Home);
-        } else if done {
+        if self.invite != before.to_uppercase() {
+            self.invite_error = None;
+        }
+        if entered {
             self.join_server(view);
         }
+        if let Some(error) = &self.invite_error {
+            SMALL.paint(ui, pos2(x + 2.0, top + 282.0), error, VOICES[1], width);
+        }
+
+        // Quem ainda não tem servidor também precisa chegar aos ajustes.
+        if view.snapshot.servers.is_empty() {
+            self.me_button(ui, view, col.right(), layout.pane.bottom() - 68.0);
+        } else {
+            self.bottom_call_bar(ui, layout, view);
+        }
     }
 
-    pub fn new_group(&mut self, ui: &mut Ui, view: &View, id: ServerId) {
+    pub fn new_group(&mut self, ui: &mut Ui, layout: Layout, view: &View, id: ServerId) {
         let Some(server) = view.snapshot.servers.iter().find(|s| s.id == id) else { return };
-        let q = Question {
-            fill: color(server.color),
-            ask: "Como vai se chamar o grupo?",
+        let p = pal(ui.ctx());
+        let col = column(layout);
+        let top = title_top(layout);
+        let (x, width) = (col.left(), col.width());
+        TITLE.paint(ui, pos2(x, top), "Novo grupo", p.ink, width);
+        let label = format!("Nome do grupo em {}", server.name);
+        SMALL.paint(ui, pos2(x, top + 66.0), &label, p.soft, width);
+        let field = Rect::from_min_size(pos2(x, top + 96.0), vec2(width, 60.0));
+        let create = Big {
+            id: "nome do grupo",
+            label: "Nome do grupo",
             hint: "Conversa fiada",
-            note: &format!("Todo mundo de {} vai poder entrar nele.", server.name),
-            action: "Criar grupo",
             limit: MAX_NAME_CHARS,
+            focus: self.opened,
+            action: "Criar",
+            kind: Kind::Full,
         };
-        let (left, done) = question(ui, &mut self.group_name, self.opened, &q);
-        if left {
-            self.go(Screen::Server(id));
-        } else if done {
+        if big_field(ui, field, &mut self.group_name, &create) {
             match clean_name(&self.group_name) {
                 Ok(name) => {
                     self.client.send(ClientMsg::CreateGroup { server: id, name });
@@ -121,9 +126,10 @@ impl App {
                 Err(e) => self.toast(e.to_string()),
             }
         }
+        self.bottom_call_bar(ui, layout, view);
     }
 
-    pub fn confirm(&mut self, ui: &mut Ui, view: &View, what: Confirm) {
+    pub fn confirm(&mut self, ui: &mut Ui, layout: Layout, view: &View, what: Confirm) {
         let (Confirm::DeleteServer(id) | Confirm::LeaveServer(id) | Confirm::DeleteGroup(id, _)) = what;
         let Some(server) = view.snapshot.servers.iter().find(|s| s.id == id) else { return };
         let (title, text, action, msg) = match what {
@@ -141,7 +147,7 @@ impl App {
             ),
             Confirm::DeleteGroup(_, group) => {
                 let Some(group) = server.groups.iter().find(|g| g.id == group) else {
-                    return self.go(Screen::Server(id));
+                    return self.go(Screen::Home);
                 };
                 (
                     format!("Apagar {}?", group.name),
@@ -151,21 +157,29 @@ impl App {
                 )
             }
         };
-        let full = ui.max_rect();
-        ui.painter().rect_filled(full, 0, color(server.color));
-        let left = back(ui, "Voltar");
-        let width = full.width() - 80.0;
-        let t = GIANT.fitting(ui, &title, width, 2);
-        let title = t.paint_in(ui, full.min + vec2(40.0, 150.0), &title, INK, width, 2);
-        let text = BODY.paint(ui, pos2(title.left(), title.bottom() + 24.0), text, INK);
-        let at = pos2(title.left(), text.bottom() + 24.0);
-        let keep = button(ui, at, "Deixar como está", Kind::Full);
-        if left || keep.clicked() {
-            return self.go(Screen::Server(id));
+        let back = if matches!(what, Confirm::DeleteGroup(..)) { Screen::Home } else { Screen::Server(id) };
+        let p = pal(ui.ctx());
+        let col = column(layout);
+        let (x, width) = (col.left(), col.width());
+        let top = title_top(layout);
+        let galley = TITLE.layout(ui, &title, p.ink, width, 2);
+        let below = top + galley.size().y + 16.0;
+        ui.painter().galley(pos2(x, top), galley, p.ink);
+        let galley = BODY.layout(ui, text, p.soft, width, 3);
+        let row = below + galley.size().y + 24.0;
+        ui.painter().galley(pos2(x, below), galley, p.soft);
+
+        let keep = button(ui, pos2(x, row), "Deixar como está", Kind::Full);
+        if keep.clicked() {
+            return self.go(back);
         }
-        if button(ui, pos2(keep.rect.right() + 14.0, at.y), action, Kind::Outline).clicked() {
+        if button(ui, pos2(keep.rect.right() + 12.0, row), action, Kind::Light).clicked() {
             self.client.send(msg);
-            self.go(if matches!(what, Confirm::DeleteGroup(..)) { Screen::Server(id) } else { Screen::Home });
+            self.go(if matches!(what, Confirm::LeaveServer(_) | Confirm::DeleteServer(_)) {
+                Screen::Home
+            } else {
+                back
+            });
         }
     }
 }

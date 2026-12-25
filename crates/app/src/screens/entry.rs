@@ -1,87 +1,104 @@
-//! Do primeiro uso até a conexão: nome, endereço, servidor trocado e primeiro servidor.
+//! Antes da conversa: o nome, e o que pode acontecer no caminho até o servidor.
 
+use super::forms::{Big, big_field};
 use crate::{
-    mark::{self, Look, Mark},
+    shape::{self, Voice},
     theme::*,
-    ui::{App, Screen},
+    ui::{App, Layout, current},
     widgets::*,
 };
-use eframe::egui::{Rect, Shape, Stroke, Ui, UiBuilder, pos2, vec2};
+use eframe::egui::{Align, Id, Rect, Ui, pos2, vec2};
+use std::time::Instant;
 use vozerio_client_core::{Status, View};
-use vozerio_protocol::{ClientMsg, MAX_NAME_CHARS, ServerColor};
+use vozerio_protocol::MAX_NAME_CHARS;
 
-/// Metade direita das telas de entrada.
-fn right_panel(ui: &Ui, left: f32) -> Rect {
-    let full = ui.max_rect();
-    Rect::from_min_max(pos2(full.left() + left, full.top()), full.max)
+/// Título centralizado, em duas linhas na janela estreita. Devolve quanto ele empurra o resto.
+fn heading(ui: &Ui, x: f32, y: f32, text: &str, width: f32) -> f32 {
+    let block = TITLE.paint_block(ui, x, y, text, pal(ui.ctx()).ink, width - 32.0);
+    block.height() - TITLE.line_height()
+}
+
+/// Meio da janela e o quanto o desenho, feito com 640 de altura, desce nela.
+fn centered(layout: Layout) -> (f32, f32, f32) {
+    let pane = layout.pane;
+    let shift = ((pane.height() - DESIGN.y) / 2.0).max(-24.0);
+    (pane.center().x.round(), pane.top() + shift, (pane.width() - 40.0).min(480.0))
 }
 
 impl App {
-    /// Painel com a marca da pessoa e o ID dela.
-    fn own_mark_panel(&mut self, ui: &mut Ui) {
-        let panel = right_panel(ui, 600.0);
-        let painter = ui.painter().with_clip_rect(panel);
-        painter.rect_filled(panel, 0, color(ServerColor::Ipe));
-        let center = pos2(panel.center().x, panel.center().y - 10.0);
-        Mark::from_id(&self.me()).paint(&painter, center, 700.0, Look::Speaking, INK, 0.0);
+    pub fn welcome(&mut self, ui: &mut Ui, layout: Layout) {
+        let p = pal(ui.ctx());
+        let (x, top, width) = centered(layout);
+        let me = shape::of(&self.me());
+        shape::paint(ui, Id::unique("eu na chegada"), pos2(x, top + 225.0), 132.0, me, Voice::default());
+        BODY.paint_centered(ui, x, top + 327.0, "Como te chamam?", p.soft, width);
+
+        let field = Rect::from_min_size(pos2(x - width / 2.0, top + 355.0), vec2(width, TITLE.line_height()));
+        // O cursor começa no nome e volta para ele se nada mais o tiver.
+        let focus = self.opened || ui.memory(|m| m.focused().is_none());
+        let spec = FieldSpec {
+            id: "nome na chegada",
+            label: "Como te chamam?",
+            hint: "Seu nome",
+            limit: MAX_NAME_CHARS,
+            focus,
+            align: Align::Center,
+        };
+        let entered = edit(ui, field, &mut self.name, TITLE, &spec);
+        let start = Rect::from_min_size(pos2(x - 55.0, top + 417.0), vec2(110.0, BUTTON));
+        if (button_in(ui, start, "Começar", Kind::Full).clicked() || entered)
+            && self.save_name()
+            && self.profile.settings.known_servers.len() == 1
+        {
+            // Quem apagou o nome, mas já conhece um servidor, não precisa repetir o endereço.
+            self.connect();
+        }
+
         let id = self.id_text();
-        let text = format!("Seu ID: {id}");
-        let at = pos2(panel.center().x - BODY.width(ui, &text) / 2.0, panel.bottom() - 72.0);
-        let response = link(ui, at, &text, BODY, INK, false).on_hover_text(format!(
-            "Clique para copiar. O ID fica em {}. Guarde uma cópia desse arquivo para não perder seus \
-             servidores, e não o envie a ninguém.",
-            self.profile.key_path().display()
-        ));
+        let text = format!("Seu ID é {id}");
+        let y = layout.pane.bottom() - 52.0;
+        let zone = Rect::from_center_size(pos2(x, y + 10.0), vec2(SMALL.width(ui, &text) + 24.0, 32.0));
+        let response = clickable(ui, zone, "meu ID", "Copiar o meu ID").on_hover_text("Clique para copiar");
+        highlight(ui, &response, zone, 10, p.ink);
+        SMALL.paint_centered(ui, x, y, &text, p.soft, layout.pane.width());
         if response.clicked() {
             ui.ctx().copy_text(id);
             self.toast("ID copiado.");
         }
     }
 
-    pub fn welcome(&mut self, ui: &mut Ui) {
-        self.own_mark_panel(ui);
-        let at = ui.max_rect().min + vec2(40.0, 150.0);
-        let title = TITLE.paint(ui, at, "Esta é a\nsua marca", INK);
-        let text = "Ela nasceu agora, do ID único deste computador. É por ela que as pessoas vão reconhecer \
-                    você. Sem e-mail e sem senha.";
-        let text = BODY.paint_in(ui, pos2(at.x, title.bottom() + 18.0), text, INK, 460.0, 9);
-        let spec = name_field(self.opened);
-        let field = field(ui, pos2(at.x, text.bottom() + 36.0), &mut self.name, &spec);
-        let start = button(ui, pos2(at.x, field.rect.bottom() + 36.0), "Começar", Kind::Full);
-        if (start.clicked() || field.submitted) && self.save_name() && self.profile.settings.known_servers.len() == 1
-        {
-            // Quem apagou o nome, mas já conhece um servidor, não precisa repetir o endereço.
-            self.connect();
-        }
-    }
-
-    pub fn address_screen(&mut self, ui: &mut Ui, status: &Status) {
+    pub fn address_screen(&mut self, ui: &mut Ui, layout: Layout, status: &Status) {
+        let p = pal(ui.ctx());
+        let (x, top, width) = centered(layout);
         let connecting = *status == Status::Connecting;
-        meeting_point(ui, connecting);
-
-        let at = ui.max_rect().min + vec2(40.0, 150.0);
-        let title = TITLE.paint(ui, at, "Onde vocês\nse encontram?", INK);
+        let me = shape::of(&self.me());
+        // Os ecos saindo mostram que está chamando o servidor.
+        let voice = Voice { speaking: connecting, ..Default::default() };
+        shape::paint(ui, Id::unique("eu chamando"), pos2(x, top + 176.0), 96.0, me, voice);
+        let top = top + heading(ui, x, top + 260.0, "Onde vocês se encontram?", layout.pane.width());
         let text = "Digite o endereço que passaram para você. O Vozerio guarda e conecta sozinho da próxima vez.";
-        let text = BODY.paint_in(ui, pos2(at.x, title.bottom() + 18.0), text, INK, 460.0, 9);
-        let spec = FieldSpec {
+        let block = BODY.paint_block(ui, x, top + 310.0, text, p.soft, width);
+
+        // Na janela estreita o texto ocupa mais linhas e empurra o campo.
+        let field_top = (top + 384.0).max(block.bottom() + 24.0);
+        let field = Rect::from_min_size(pos2(x - width / 2.0, field_top), vec2(width, 60.0));
+        let big = Big {
             id: "endereço",
-            label: "Endereço",
+            label: "Endereço do servidor",
             hint: "voz.exemplo.com",
-            width: 460.0,
             limit: 200,
             focus: self.opened,
+            action: if connecting { "Cancelar" } else { "Conectar" },
+            kind: if connecting { Kind::Paper } else { Kind::Full },
         };
-        let field = field(ui, pos2(at.x, text.bottom() + 36.0), &mut self.address, &spec);
-        let row = pos2(at.x, field.rect.bottom() + 36.0);
+        let pressed = big_field(ui, field, &mut self.address, &big);
         if connecting {
-            let waiting = ui.add_enabled_ui(false, |ui| button(ui, row, "Conectando", Kind::Full)).inner;
-            let cancel = pos2(waiting.rect.right() + 14.0, row.y);
-            if button(ui, cancel, "Cancelar", Kind::Outline).clicked() {
+            if pressed {
                 self.client.disconnect();
             }
             return;
         }
-        if button(ui, row, "Conectar", Kind::Full).clicked() || field.submitted {
+        if pressed {
             self.address = self.address.trim().to_owned();
             if self.address.is_empty() {
                 self.toast("Digite o endereço do servidor.");
@@ -92,212 +109,82 @@ impl App {
             }
         }
         if let Status::Failed(reason) = status {
-            BODY.paint_in(ui, pos2(at.x, row.y + BUTTON_HEIGHT + 24.0), reason, INK, 460.0, 4);
+            SMALL.paint_block(ui, x, field.bottom() + 12.0, reason, VOICES[1], width);
         }
     }
 
-    pub fn server_changed(&mut self, ui: &mut Ui, view: &View) {
+    pub fn server_changed(&mut self, ui: &mut Ui, layout: Layout, view: &View) {
         let Status::ServerChanged { known, seen } = &view.status else { return };
-        let panel = right_panel(ui, 640.0);
-        ui.painter().rect_filled(panel, 0, PEPPER);
-        let x = panel.center().x;
-        let top = panel.center().y - 400.0;
-        for (print, label, y) in [(known, "Da última vez", 60.0), (seen, "Agora", 400.0)] {
-            let mark = print_mark(print);
-            mark.paint(ui.painter(), pos2(x, top + y + 165.0), 330.0, Look::Open, PAPER, 0.0);
-            GROUP.paint_centered(ui, x, top + y + 296.0, label, PAPER, 400.0);
+        let p = pal(ui.ctx());
+        let (x, top, width) = centered(layout);
+        for (print, label, dx) in [(known, "Da última vez", -80.0), (seen, "Agora", 80.0)] {
+            let at = pos2(x + dx, top + 160.0);
+            let id = Id::unique(("impressão", label));
+            shape::paint(ui, id, at, 80.0, print_shape(print), Voice::default());
+            SMALL.paint_centered(ui, at.x, at.y + 52.0, label, p.soft, 150.0);
         }
-
-        let at = ui.max_rect().min + vec2(40.0, 150.0);
-        let title = TITLE.paint(ui, at, "Este não é o\nmesmo servidor", INK);
+        let top = top + heading(ui, x, top + 260.0, "Este não é o mesmo servidor", layout.pane.width());
         let text = format!(
             "O computador que respondeu em {} não é o da última vez. Pode ser uma reinstalação, ou alguém se \
-             passando por ele.",
+             passando por ele. Pergunte a quem cuida do servidor antes de continuar.",
             self.address
         );
-        let text = BODY.paint_in(ui, pos2(at.x, title.bottom() + 18.0), &text, INK, 500.0, 5);
-        let ask = "Pergunte a quem cuida do servidor antes de continuar.";
-        let ask = BODY.paint_in(ui, pos2(at.x, text.bottom() + 18.0), ask, INK, 500.0, 2);
-        let row = pos2(at.x, ask.bottom() + 36.0);
-        let no = button(ui, row, "Não conectar", Kind::Full);
-        if no.clicked() {
+        let block = BODY.paint_block(ui, x, top + 310.0, &text, p.soft, width);
+
+        let (a, b) = (button_width(ui, "Não conectar"), button_width(ui, "Confiar neste agora"));
+        let left = x - (a + 12.0 + b) / 2.0;
+        let row = block.bottom() + 28.0;
+        if button(ui, pos2(left, row), "Não conectar", Kind::Full).clicked() {
             self.client.disconnect();
         }
-        if button(ui, pos2(no.rect.right() + 14.0, row.y), "Confiar neste agora", Kind::Outline).clicked() {
+        if button(ui, pos2(left + a + 12.0, row), "Confiar neste agora", Kind::Light).clicked() {
             self.profile.settings.known_servers.insert(self.address.clone(), seen.clone());
             self.save();
             self.connect();
         }
     }
 
-    pub fn first_use(&mut self, ui: &mut Ui, view: &View) {
-        let full = ui.max_rect();
-        let middle = full.center().x;
-        let halves = [
-            Rect::from_min_max(full.min, pos2(middle, full.bottom())),
-            Rect::from_min_max(pos2(middle, full.top()), full.max),
-        ];
-        for (i, half) in halves.into_iter().enumerate() {
-            let create = i == 0;
-            let fill = color(if create { ServerColor::Erva } else { ServerColor::Ceu });
-            ui.painter().rect_filled(half, 0, fill);
-            let top = half.bottom() - 434.0;
-            let shape = if create { mark::TOME } else { mark::ROSA };
-            let center = pos2(half.left() + 149.0, top - 151.0);
-            shape.paint(ui.painter(), center, 330.0, Look::Closed, INK, 0.0);
-
-            let (title, text, button_text) = if create {
-                ("Crie um\nservidor", "Um lugar para a sua turma conversar.", "Criar servidor")
-            } else {
-                ("Entre com\num convite", "Cole o código que mandaram para você.", "Entrar no servidor")
-            };
-            let x = half.left() + 40.0;
-            let title = TITLE.paint(ui, pos2(x, top), title, INK);
-            let text = BODY.paint_in(ui, pos2(x, title.bottom() + 16.0), text, INK, 420.0, 2);
-            let at = pos2(x, text.bottom() + 36.0);
-            let field = if create {
-                let spec = FieldSpec {
-                    id: "nome do servidor",
-                    label: "Nome do servidor",
-                    hint: "Os de Sempre",
-                    width: 480.0,
-                    limit: MAX_NAME_CHARS,
-                    focus: self.opened,
-                };
-                field(ui, at, &mut self.server_name, &spec)
-            } else {
-                let spec = FieldSpec {
-                    id: "convite",
-                    label: "Código do convite",
-                    hint: "K7QF2MXR9T",
-                    width: 480.0,
-                    limit: 20,
-                    focus: false,
-                };
-                let field = field(ui, at, &mut self.invite, &spec);
-                self.invite = self.invite.to_uppercase();
-                field
-            };
-            let go = button(ui, pos2(x, field.rect.bottom() + 36.0), button_text, Kind::Full);
-            if go.clicked() || field.submitted {
-                if create { self.create_server(view) } else { self.join_server(view) }
-            }
-        }
-        self.own_badge(ui);
-    }
-
-    /// A pessoa conectada: nome, marca, endereço e saída.
-    pub fn profile_screen(&mut self, ui: &mut Ui) {
-        self.own_mark_panel(ui);
-        if back(ui, "Início") {
-            return self.go(Screen::Home);
-        }
-        let full = ui.max_rect();
-        let at = full.min + vec2(40.0, 150.0);
-        let title = TITLE.paint(ui, at, "Esta é a\nsua marca", INK);
-        let field = field(ui, pos2(at.x, title.bottom() + 36.0), &mut self.name, &name_field(self.opened));
-        let row = pos2(at.x, field.rect.bottom() + 36.0);
-        let changed = self.name.trim() != self.profile.settings.name;
-        let save = ui.add_enabled_ui(changed, |ui| button(ui, row, "Mudar nome", Kind::Full)).inner;
-        if (save.clicked() || (field.submitted && changed)) && self.save_name() {
-            self.client.send(ClientMsg::SetName(self.name.clone()));
-            self.toast("Nome mudado.");
-        }
-        if button(ui, pos2(save.rect.right() + 14.0, row.y), "Ajustar o som", Kind::Outline).clicked() {
-            return self.go(Screen::Sound);
+    pub fn reconnecting(&mut self, ui: &mut Ui, layout: Layout, view: &View) {
+        let Status::Reconnecting { retry_at } = view.status else { return };
+        let p = pal(ui.ctx());
+        let (x, top, width) = centered(layout);
+        let me = shape::of(&self.me());
+        let voice = Voice { closed: true, ..Default::default() };
+        shape::paint(ui, Id::unique("eu sem conexão"), pos2(x, top + 176.0), 124.0, me, voice);
+        let top = top + heading(ui, x, top + 260.0, "Voltando para vocês", layout.pane.width());
+        let left = retry_at.map(|t| t.saturating_duration_since(Instant::now()).as_secs_f32().ceil() as u32);
+        let text = match left {
+            None | Some(0) => "A conexão caiu. Tentando agora.".to_owned(),
+            Some(1) => "A conexão caiu. Nova tentativa em 1 segundo.".to_owned(),
+            Some(n) => format!("A conexão caiu. Nova tentativa em {n} segundos."),
+        };
+        BODY.paint_block(ui, x, top + 310.0, &text, p.soft, width);
+        if let Some((server, group)) = current(view) {
+            let text = format!("Sua voz não está saindo de {}, em {}.", group.name, server.name);
+            SMALL.paint_block(ui, x, top + 344.0, &text, p.soft, width);
         }
 
-        let bottom = full.bottom();
-        SMALL.paint(ui, pos2(at.x, bottom - 144.0), "Conectado em", INK_SOFT);
-        GROUP.paint_in(ui, pos2(at.x, bottom - 119.0), &self.address, INK, 500.0, 1);
-        if link(ui, pos2(at.x, bottom - 72.0), "Trocar de endereço", BODY, INK, true).clicked() {
-            self.go(Screen::Home);
+        let (a, b) = (button_width(ui, "Tentar agora"), button_width(ui, "Trocar de endereço"));
+        let start = x - (a + 12.0 + b) / 2.0;
+        let row = top + 408.0;
+        let waiting = left.is_some_and(|n| n > 0);
+        let retry = ui.add_enabled_ui(waiting, |ui| button(ui, pos2(start, row), "Tentar agora", Kind::Full)).inner;
+        if retry.clicked() {
+            self.client.retry_now();
+        }
+        if button(ui, pos2(start + a + 12.0, row), "Trocar de endereço", Kind::Light).clicked() {
             self.client.disconnect();
         }
     }
-
-    /// Ajustes, nome e marca, no topo do Início.
-    pub fn own_badge(&mut self, ui: &mut Ui) {
-        let full = ui.max_rect();
-        let y = full.top() + TOP_BAR / 2.0;
-        let right = full.right() - 150.0;
-        let name = BODY.layout(ui, &self.profile.settings.name, INK, 300.0, 1);
-        let name_x = right - 52.0 - 12.0 - name.size().x;
-        let settings = pos2(name_x - 12.0 - 11.0, y);
-        let zone = Rect::from_center_size(settings, vec2(36.0, 36.0));
-        let sound = clickable(ui, zone, "ajustes", "Ajustar o som").on_hover_text("Ajustar o som");
-        if sound.hovered() || sound.has_focus() {
-            ui.painter().circle_filled(settings, 18.0, INK.gamma_multiply(0.1));
-        }
-        Icon::Settings.paint(ui, settings, 22.0, INK);
-
-        let zone = Rect::from_min_max(pos2(name_x - 4.0, full.top()), pos2(right, full.top() + TOP_BAR));
-        let me = clickable(ui, zone, "você", "Seu nome e sua marca").on_hover_text("Seu nome e sua marca");
-        let at = pos2(name_x, y - BODY.line_height() / 2.0);
-        if me.hovered() || me.has_focus() {
-            ui.painter().hline(name_x..=name_x + name.size().x, y + 9.0, Stroke::new(1.0, INK));
-        }
-        ui.painter().galley(at, name, INK);
-        Mark::from_id(&self.me()).paint(ui.painter(), pos2(right - 26.0, y), 52.0, Look::Open, INK, 0.0);
-        if sound.clicked() {
-            self.go(Screen::Sound);
-        } else if me.clicked() {
-            self.go(Screen::Profile);
-        }
-    }
 }
 
-fn name_field(focus: bool) -> FieldSpec<'static> {
-    FieldSpec {
-        id: "nome",
-        label: "Como te chamam?",
-        hint: "Seu nome",
-        width: 460.0,
-        limit: MAX_NAME_CHARS,
-        focus,
-    }
-}
-
-fn print_mark(print: &str) -> Mark {
+/// A impressão de um servidor vira uma forma, mais fácil de comparar do que o código.
+fn print_shape(print: &str) -> usize {
     #[cfg(feature = "demo")]
     if let Ok(n) = print.parse::<u8>() {
         let mut id = [0; 32];
         id[0] = n;
-        return Mark::from_id(&id);
+        return shape::of(&id);
     }
-    Mark::from_id(print.as_bytes())
-}
-
-/// O servidor no meio, repassando as vozes. Enquanto conecta, as ondas andam até ele.
-fn meeting_point(ui: &mut Ui, moving: bool) {
-    let panel = right_panel(ui, 600.0);
-    ui.scope_builder(UiBuilder::new().max_rect(panel), |ui| {
-        ui.set_clip_rect(panel);
-        ui.painter().rect_filled(panel, 0, color(ServerColor::Ceu));
-        let origin = panel.center() - vec2(340.0, 400.0);
-        let center = origin + vec2(340.0, 410.0);
-        let phase = if moving { ui.input(|i| i.time * 9.0 % std::f64::consts::TAU) as f32 } else { 0.0 };
-        let people = [
-            (mark::LIA, vec2(150.0, 220.0)),
-            (mark::CAIO, vec2(540.0, 190.0)),
-            (mark::BETO, vec2(130.0, 610.0)),
-            (mark::NARA, vec2(545.0, 620.0)),
-        ];
-        for (shape, at) in people {
-            let at = origin + at;
-            let (length, along) = ((center - at).length(), (center - at).normalized());
-            let points = (0..=180).map(|i| {
-                let f = i as f32 / 180.0;
-                let wave = 9.0
-                    * (phase - f * std::f32::consts::PI * 9.0).sin()
-                    * (f * std::f32::consts::PI).sin();
-                at + along * (90.0 + (length - 190.0) * f) + along.rot90() * wave
-            });
-            ui.painter().add(Shape::line(points.collect(), Stroke::new(3.0, INK)));
-            shape.paint(ui.painter(), at, 190.0, Look::Open, INK, 0.0);
-        }
-        ui.painter().circle_filled(center, 85.0, INK);
-        let y = center.y - GROUP.line_height() / 2.0;
-        GROUP.paint_centered(ui, center.x, y, "Vozerio", color(ServerColor::Ceu), 160.0);
-    });
+    shape::of(print.as_bytes())
 }
