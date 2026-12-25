@@ -22,15 +22,15 @@ macro_rules! texts {
 
 texts! {
     language_name save_failed paste_code invite_saved close_notice people_zero people_one people_other
-    need_full_invite invite_changed crypto_setup crypto_mismatch call_no_answer sound_failed
-    invite_incomplete not_connected invite_other_server invite_not_stored replaced version_mismatch
+    need_invite crypto_setup crypto_mismatch call_no_answer sound_failed
+    invite_incomplete not_connected invite_not_stored replaced version_mismatch
     unexpected_reply invalid_address invalid_port address_not_found no_answer cannot_connect
     refusal_empty_name refusal_name_too_long refusal_name_invalid refusal_unexpected_message
     refusal_invalid_session refusal_unconfirmed_id refusal_no_new_people refusal_too_many_ids
     refusal_no_new_servers refusal_too_many_servers refusal_server_limit refusal_group_limit
     refusal_invite_not_found refusal_owner_cannot_leave refusal_owner_only refusal_group_not_found
     refusal_group_full refusal_invalid_join refusal_outdated_invite refusal_key_timeout refusal_not_a_member
-    refusal_owner_cannot_be_removed refusal_internal settings sensitivity sensitivity_hint microphone output
+    refusal_owner_cannot_be_removed refusal_stale_key refusal_internal settings sensitivity sensitivity_hint microphone output
     searching none_found system_default system_default_named test_sound hear_myself stop_hearing dark_mode
     language change_name change_address you_are_at what_to_call_you your_name save name_changed name_changed_in_call id_copied
     id_tooltip copy_my_id start your_id click_to_copy where_do_you_meet type_the_address server_address
@@ -39,7 +39,8 @@ texts! {
     create_or_join new_server_name server_name_example create invite_code paste_here join new_group
     group_name_in group_name group_name_example delete_title leave_title remove_title delete_server_text
     leave_server_text delete_group_text remove_member_text delete_server leave_server delete_group
-    remove_member keep_as_is you online offline invite copy_invite copied create_group invite_missing
+    remove_member keep_as_is you online offline copy_invite copied create_group invite_missing code_missing code_missing_owner
+    enter_code new_code new_code_title new_code_text new_code_lost_text remove_member_lost_text
     invite_replaced remove_named remove just_you open_named server_tooltip no_output output_failed
     leave no_microphone microphone_failed microphone_off microphone_on only_listening press_m
     turn_microphone_on turn_microphone_off pick_a_group invite_action invite_to back_to join_group delete
@@ -133,6 +134,7 @@ pub fn refusal(reason: Refusal) -> String {
         Refusal::KeyExchangeTimeout => &t.refusal_key_timeout,
         Refusal::NotAMember => &t.refusal_not_a_member,
         Refusal::OwnerCannotBeRemoved => &t.refusal_owner_cannot_be_removed,
+        Refusal::StaleKey => &t.refusal_stale_key,
         Refusal::Internal => &t.refusal_internal,
     };
     text.clone()
@@ -142,8 +144,8 @@ pub fn notice(notice: &Notice) -> String {
     let t = t();
     let text = match notice {
         Notice::Refused(reason) => return refusal(*reason),
-        Notice::NeedFullInvite => &t.need_full_invite,
-        Notice::InviteChanged => &t.invite_changed,
+        Notice::NeedInvite => &t.need_invite,
+        Notice::CannotStore => &t.invite_not_stored,
         Notice::CryptoSetup => &t.crypto_setup,
         Notice::CryptoMismatch => &t.crypto_mismatch,
         Notice::CallNoAnswer => &t.call_no_answer,
@@ -157,8 +159,6 @@ pub fn join_error(error: JoinError) -> String {
     match error {
         JoinError::Incomplete => &t.invite_incomplete,
         JoinError::NotConnected => &t.not_connected,
-        JoinError::OtherServer => &t.invite_other_server,
-        JoinError::CannotStore => &t.invite_not_stored,
     }
     .clone()
 }

@@ -43,7 +43,7 @@ impl Keys {
         pending.or_else(|| self.active.as_ref().filter(|c| !c.is_ready()).map(|c| c.group))
     }
 
-    /// Is any call using an invite its server has since replaced? `scope` says what each group's
+    /// Is any call using a key its server has since replaced? `scope` says what each group's
     /// server uses now.
     pub fn outdated(&self, scope: impl Fn(GroupId) -> Option<String>) -> bool {
         let pending = self.pending.as_ref().map(|(call, _)| call);

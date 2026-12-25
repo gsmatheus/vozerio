@@ -32,7 +32,7 @@ async fn error(link: &mut Link) -> Refusal {
 }
 
 fn create() -> ClientMsg {
-    ClientMsg::CreateServer { name: "Home".into(), color: ServerColor::Ipe }
+    new_server().0
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -97,11 +97,12 @@ async fn whoever_ignores_the_key_exchange_is_dropped() {
     let dir = Dir::new("stalled");
     let addr = server(&dir, Limits { commit_timeout: Duration::from_millis(400), ..Default::default() });
     let mut one = join(&addr, 1, "One").await;
-    send(&mut one, create()).await;
+    let (create, lookup) = new_server();
+    send(&mut one, create).await;
     let s = state_where(&mut one, |s| !s.servers.is_empty()).await;
-    let (invite, group) = (s.servers[0].invite.clone(), s.servers[0].groups[0].id);
+    let group = s.servers[0].groups[0].id;
     let mut two = join(&addr, 2, "Two").await;
-    send(&mut two, ClientMsg::JoinServer { invite }).await;
+    send(&mut two, ClientMsg::JoinServer { lookup }).await;
     state_where(&mut two, |s| !s.servers.is_empty()).await;
 
     send(&mut one, enter(group)).await;

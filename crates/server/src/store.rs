@@ -2,15 +2,26 @@
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 use vozerio_protocol::{
-    GroupId, GroupInfo, MAX_GROUPS_PER_SERVER, MAX_SERVERS_PER_USER, Member, Refusal, ServerColor, ServerId,
-    ServerInfo, UserId,
+    Access, GroupId, GroupInfo, LookupId, MAX_ENVELOPE_BYTES, MAX_GRANT_BYTES, MAX_GRANTS_PER_MSG,
+    MAX_GROUPS_PER_SERVER, MAX_SERVERS_PER_USER, Member, MemberMac, Proof, Refusal, Rekey, ServerColor, ServerId,
+    ServerInfo, SpaceId, UserId,
 };
 
-/// Without characters that look alike (0/O, 1/I/L).
-const INVITE_ALPHABET: &[u8; 31] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
-const INVITE_LEN: usize = 10;
+const SCHEMA_VERSION: u32 = 1;
+const SERVERS_COLUMNS: &str = "
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    owner BLOB NOT NULL REFERENCES users(id),
+    color INTEGER NOT NULL DEFAULT 0,
+    space BLOB,
+    epoch INTEGER NOT NULL DEFAULT 0,
+    lookup BLOB UNIQUE,
+    envelope BLOB";
+/// Name, owner, colour, space, epoch and envelope.
+type ServerRow = (String, UserId, u32, Option<SpaceId>, u32, Option<Vec<u8>>);
 
 pub struct Store {
     db: Connection,
@@ -29,45 +40,14 @@ impl Store {
     }
 
     fn init(db: Connection) -> Result<Self> {
-        db.pragma_update(None, "foreign_keys", true)?;
-        db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS users (
-                 id BLOB PRIMARY KEY,
-                 name TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS servers (
-                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                 name TEXT NOT NULL,
-                 invite TEXT NOT NULL UNIQUE,
-                 owner BLOB NOT NULL REFERENCES users(id)
-             );
-             CREATE TABLE IF NOT EXISTS members (
-                 server INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
-                 user BLOB NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                 PRIMARY KEY (server, user)
-             );
-             CREATE INDEX IF NOT EXISTS members_user ON members(user);
-             CREATE TABLE IF NOT EXISTS groups (
-                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                 server INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
-                 name TEXT NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS groups_server ON groups(server);",
-        )?;
-        // Databases created before servers had a colour.
-        let has_color: bool = db.query_row(
-            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('servers') WHERE name = 'color')",
-            [],
-            |r| r.get(0),
-        )?;
-        if !has_color {
-            db.execute_batch(
-                "BEGIN;
-                 ALTER TABLE servers ADD COLUMN color INTEGER NOT NULL DEFAULT 0;
-                 UPDATE servers SET color = (id - 1) % 5;
-                 COMMIT;",
-            )?;
+        // Rebuilding a table with foreign keys on would delete what refers to it.
+        db.pragma_update(None, "foreign_keys", false)?;
+        let version: u32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        anyhow::ensure!(version <= SCHEMA_VERSION, "the database is from a newer server");
+        if version < SCHEMA_VERSION {
+            migrate(&db).context("updating the database")?;
         }
+        db.pragma_update(None, "foreign_keys", true)?;
         Ok(Self { db })
     }
 
@@ -92,26 +72,22 @@ impl Store {
         Ok(self.db.query_row("SELECT COUNT(*) FROM servers", [], |r| r.get(0))?)
     }
 
-    pub fn create_server(&mut self, owner: &UserId, name: &str, color: ServerColor) -> Result<ServerId> {
+    pub fn create_server(&mut self, owner: &UserId, name: &str, color: ServerColor, key: &Rekey) -> Result<ServerId> {
         self.check_server_limit(owner)?;
-        let invite = new_invite()?;
         let tx = self.db.transaction()?;
-        tx.execute(
-            "INSERT INTO servers (name, invite, owner, color) VALUES (?1, ?2, ?3, ?4)",
-            params![name, invite, owner, color as u8],
-        )?;
+        tx.execute("INSERT INTO servers (name, owner, color) VALUES (?1, ?2, ?3)", params![name, owner, color as u8])?;
         let id = tx.last_insert_rowid();
+        set_key(&tx, id, key)?;
         tx.execute("INSERT INTO members (server, user) VALUES (?1, ?2)", params![id, owner])?;
         tx.execute("INSERT INTO groups (server, name) VALUES (?1, 'General')", [id])?;
         tx.commit()?;
         Ok(id)
     }
 
-    pub fn join_server(&self, user: &UserId, invite: &str) -> Result<ServerId> {
-        let invite = invite.trim().to_ascii_uppercase();
+    pub fn join_server(&self, user: &UserId, lookup: &LookupId) -> Result<ServerId> {
         let id: Option<ServerId> = self
             .db
-            .query_row("SELECT id FROM servers WHERE invite = ?1", [&invite], |r| r.get(0))
+            .query_row("SELECT id FROM servers WHERE lookup = ?1", [hashed(lookup)], |r| r.get(0))
             .optional()?;
         let Some(id) = id else { return Err(Refusal::InviteNotFound.into()) };
         if !self.is_member(id, user)? {
@@ -129,18 +105,60 @@ impl Store {
         Ok(self.db.execute("DELETE FROM members WHERE server = ?1 AND user = ?2", params![server, user])? > 0)
     }
 
-    /// Takes someone out and replaces the invite, so the one they know stops working.
-    pub fn remove_member(&mut self, owner: &UserId, server: ServerId, user: &UserId) -> Result<()> {
+    /// Takes someone out and replaces the key and the code, so what they know stops working.
+    pub fn remove_member(&mut self, owner: &UserId, server: ServerId, user: &UserId, key: &Rekey) -> Result<()> {
         self.require_owner(server, owner)?;
         if self.is_owner(server, user)? {
             return Err(Refusal::OwnerCannotBeRemoved.into());
         }
-        let invite = new_invite()?;
         let tx = self.db.transaction()?;
         if tx.execute("DELETE FROM members WHERE server = ?1 AND user = ?2", params![server, user])? == 0 {
             return Err(Refusal::NotAMember.into());
         }
-        tx.execute("UPDATE servers SET invite = ?1 WHERE id = ?2", params![invite, server])?;
+        set_key(&tx, server, key)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn rekey(&mut self, owner: &UserId, server: ServerId, key: &Rekey) -> Result<()> {
+        self.require_owner(server, owner)?;
+        let tx = self.db.transaction()?;
+        set_key(&tx, server, key)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Kept for the owner to read; only the owner can tell whether it is right.
+    pub fn prove(&self, user: &UserId, server: ServerId, epoch: u32, mac: &MemberMac) -> Result<()> {
+        if epoch == 0 || epoch > self.epoch(server)? {
+            return Err(Refusal::StaleKey.into());
+        }
+        let changed = self.db.execute(
+            "UPDATE members SET proof_epoch = ?3, proof = ?4 WHERE server = ?1 AND user = ?2",
+            params![server, user, epoch, mac],
+        )?;
+        if changed == 0 {
+            return Err(Refusal::NotAMember.into());
+        }
+        Ok(())
+    }
+
+    pub fn grant(&mut self, owner: &UserId, server: ServerId, epoch: u32, grants: &[(UserId, Vec<u8>)]) -> Result<()> {
+        self.require_owner(server, owner)?;
+        if epoch != self.epoch(server)? {
+            return Err(Refusal::StaleKey.into());
+        }
+        if grants.len() > MAX_GRANTS_PER_MSG || grants.iter().any(|(_, g)| g.len() > MAX_GRANT_BYTES) {
+            return Err(Refusal::UnexpectedMessage.into());
+        }
+        let tx = self.db.transaction()?;
+        for (user, grant) in grants {
+            // Whoever left in the meantime is just skipped.
+            tx.execute(
+                "UPDATE members SET grant_epoch = ?3, grant_sealed = ?4 WHERE server = ?1 AND user = ?2",
+                params![server, user, epoch, grant],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -189,12 +207,22 @@ impl Store {
 
     /// The server's stored data; presence (`online`, `participants`) is filled in by the caller.
     pub fn server_info(&self, server: ServerId, viewer: &UserId) -> Result<ServerInfo> {
-        let (name, invite, owner, color): (String, String, UserId, u32) = self.db.query_row(
-            "SELECT name, invite, owner, color FROM servers WHERE id = ?1",
+        let (name, owner, color, space, epoch, envelope): ServerRow = self.db.query_row(
+            "SELECT name, owner, color, space, epoch, envelope FROM servers WHERE id = ?1",
             [server],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )?;
         let color = ServerColor::ALL.get(color as usize).copied().unwrap_or_default();
+        let grant: Option<Vec<u8>> = self
+            .db
+            .query_row(
+                "SELECT grant_sealed FROM members WHERE server = ?1 AND user = ?2 AND grant_epoch = ?3",
+                params![server, viewer, epoch],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let access = space.zip(envelope).map(|(space, envelope)| Access { space, epoch, envelope, grant });
         let mut q = self.db.prepare_cached("SELECT id, name FROM groups WHERE server = ?1 ORDER BY id")?;
         let groups = q
             .query_map([server], |r| {
@@ -202,16 +230,25 @@ impl Store {
             })?
             .collect::<rusqlite::Result<_>>()?;
         let mut q = self.db.prepare_cached(
-            "SELECT u.id, u.name FROM members m JOIN users u ON u.id = m.user
+            "SELECT u.id, u.name, m.proof_epoch, m.proof, m.grant_epoch FROM members m JOIN users u ON u.id = m.user
              WHERE m.server = ?1 ORDER BY u.name COLLATE NOCASE, u.id",
         )?;
         let members = q
-            .query_map([server], |r| Ok(Member { user: r.get(0)?, name: r.get(1)?, online: false }))?
+            .query_map([server], |r| {
+                let proof = r.get::<_, Option<u32>>(2)?.zip(r.get(3)?).map(|(epoch, mac)| Proof { epoch, mac });
+                Ok(Member { user: r.get(0)?, name: r.get(1)?, online: false, proof, granted: r.get(4)? })
+            })?
             .collect::<rusqlite::Result<_>>()?;
-        Ok(ServerInfo { id: server, name, color, invite, is_owner: owner == *viewer, groups, members })
+        Ok(ServerInfo { id: server, name, color, access, is_owner: owner == *viewer, groups, members })
     }
 
-    fn group_server(&self, group: GroupId) -> Result<Option<ServerId>> {
+    /// 0: the server has no key yet.
+    fn epoch(&self, server: ServerId) -> Result<u32> {
+        let epoch = self.db.query_row("SELECT epoch FROM servers WHERE id = ?1", [server], |r| r.get(0)).optional()?;
+        epoch.ok_or_else(|| Refusal::NotAMember.into())
+    }
+
+    pub fn group_server(&self, group: GroupId) -> Result<Option<ServerId>> {
         Ok(self
             .db
             .query_row("SELECT server FROM groups WHERE id = ?1", [group], |r| r.get(0))
@@ -251,23 +288,86 @@ impl Store {
     }
 }
 
-fn new_invite() -> Result<String> {
-    let mut out = String::with_capacity(INVITE_LEN);
-    while out.len() < INVITE_LEN {
-        let mut byte = [0u8];
-        getrandom::fill(&mut byte).map_err(|e| anyhow::anyhow!("random generator: {e}"))?;
-        // Discards the remainder so every character stays equally likely.
-        let limit = 256 - 256 % INVITE_ALPHABET.len();
-        if (byte[0] as usize) < limit {
-            out.push(INVITE_ALPHABET[byte[0] as usize % INVITE_ALPHABET.len()] as char);
-        }
+/// The server keeps the hash, so that a copy of the database does not let anyone in.
+fn hashed(lookup: &LookupId) -> [u8; 32] {
+    Sha256::digest(lookup).into()
+}
+
+/// The new epoch has to be the next one: two changes made at once must not overwrite each other.
+fn set_key(db: &Connection, server: ServerId, key: &Rekey) -> Result<()> {
+    if key.invitation.envelope.len() > MAX_ENVELOPE_BYTES {
+        return Err(Refusal::UnexpectedMessage.into());
     }
-    Ok(out)
+    let changed = db.execute(
+        "UPDATE servers SET space = ?2, epoch = ?3, lookup = ?4, envelope = ?5 WHERE id = ?1 AND epoch = ?3 - 1",
+        params![server, key.space, key.epoch, hashed(&key.invitation.lookup), key.invitation.envelope],
+    )?;
+    if changed == 0 {
+        return Err(Refusal::StaleKey.into());
+    }
+    Ok(())
+}
+
+/// Takes a database at any earlier version to the current one, in one transaction.
+fn migrate(db: &Connection) -> Result<()> {
+    let has = |table: &str, column: &str| -> Result<bool> {
+        Ok(db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            [table, column],
+            |r| r.get(0),
+        )?)
+    };
+    let tx = db.unchecked_transaction()?;
+    // Version 1: the server no longer knows the invite code (servers before it lose theirs, and the
+    // owner's app makes a new one).
+    if has("servers", "invite")? {
+        let color = if has("servers", "color")? { "color" } else { "(id - 1) % 5" };
+        tx.execute_batch(&format!(
+            "CREATE TABLE servers_new ({SERVERS_COLUMNS});
+             INSERT INTO servers_new (id, name, owner, color) SELECT id, name, owner, {color} FROM servers;
+             -- The new table carries on the numbering, so an id that was deleted is not used again.
+             DELETE FROM sqlite_sequence WHERE name = 'servers_new';
+             UPDATE sqlite_sequence SET name = 'servers_new' WHERE name = 'servers';
+             DROP TABLE servers;
+             ALTER TABLE servers_new RENAME TO servers;
+             ALTER TABLE members ADD COLUMN proof_epoch INTEGER;
+             ALTER TABLE members ADD COLUMN proof BLOB;
+             ALTER TABLE members ADD COLUMN grant_epoch INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE members ADD COLUMN grant_sealed BLOB;"
+        ))?;
+    }
+    tx.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS users (
+             id BLOB PRIMARY KEY,
+             name TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS servers ({SERVERS_COLUMNS});
+         CREATE TABLE IF NOT EXISTS members (
+             server INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+             user BLOB NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             proof_epoch INTEGER,
+             proof BLOB,
+             grant_epoch INTEGER NOT NULL DEFAULT 0,
+             grant_sealed BLOB,
+             PRIMARY KEY (server, user)
+         );
+         CREATE INDEX IF NOT EXISTS members_user ON members(user);
+         CREATE TABLE IF NOT EXISTS groups (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             server INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+             name TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS groups_server ON groups(server);
+         PRAGMA user_version = {SCHEMA_VERSION};"
+    ))?;
+    tx.commit()?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vozerio_protocol::Invitation;
 
     const ANA: UserId = [1; 32];
     const BIA: UserId = [2; 32];
@@ -279,47 +379,81 @@ mod tests {
         s
     }
 
+    fn key(epoch: u32, code: u8) -> Rekey {
+        let invitation = Invitation { lookup: [code; 16], envelope: vec![code; 90] };
+        Rekey { space: [7; 16], epoch, invitation }
+    }
+
+    fn create(s: &mut Store) -> ServerId {
+        s.create_server(&ANA, "Home", ServerColor::Sky, &key(1, 1)).unwrap()
+    }
+
+    fn refusal(r: Result<()>) -> Refusal {
+        r.unwrap_err().downcast::<Refusal>().unwrap()
+    }
+
     #[test]
     fn create_and_join_by_invite() {
         let mut s = store();
-        let id = s.create_server(&ANA, "Home", ServerColor::Sky).unwrap();
+        let id = create(&mut s);
         let info = s.server_info(id, &ANA).unwrap();
         assert!(info.is_owner);
         assert_eq!(info.color, ServerColor::Sky);
         assert_eq!(info.groups[0].name, "General");
-        assert_eq!(s.join_server(&BIA, &format!(" {} ", info.invite.to_lowercase())).unwrap(), id);
-        s.join_server(&BIA, &info.invite).unwrap();
+        let access = info.access.unwrap();
+        assert_eq!((access.epoch, access.space, access.envelope), (1, [7; 16], vec![1; 90]));
+        assert_eq!(s.join_server(&BIA, &[1; 16]).unwrap(), id);
+        s.join_server(&BIA, &[1; 16]).unwrap();
         assert_eq!(s.members_of(id).unwrap().len(), 2);
         assert!(!s.server_info(id, &BIA).unwrap().is_owner);
-        assert!(s.join_server(&BIA, "NOSUCHCODE").is_err());
+        assert!(s.join_server(&BIA, &[2; 16]).is_err());
+        let stored: Vec<u8> = s.db.query_row("SELECT lookup FROM servers", [], |r| r.get(0)).unwrap();
+        assert!(!stored.windows(16).any(|w| w == [1; 16]), "only the hash is kept");
     }
 
     #[test]
-    fn old_database_gains_colours_without_losing_data() {
+    fn an_old_database_keeps_everything_but_the_codes() {
         let db = Connection::open_in_memory().unwrap();
+        db.pragma_update(None, "foreign_keys", true).unwrap();
+        // The first version had no colours.
         db.execute_batch(
             "CREATE TABLE users (id BLOB PRIMARY KEY, name TEXT NOT NULL);
              CREATE TABLE servers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
                  invite TEXT NOT NULL UNIQUE, owner BLOB NOT NULL REFERENCES users(id));
+             CREATE TABLE members (server INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+                 user BLOB NOT NULL REFERENCES users(id) ON DELETE CASCADE, PRIMARY KEY (server, user));
+             CREATE TABLE groups (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 server INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE, name TEXT NOT NULL);
              INSERT INTO users VALUES (zeroblob(32), 'Ana');
-             INSERT INTO servers (name, invite, owner) VALUES ('Home', 'A', zeroblob(32)), ('Street', 'B', zeroblob(32));",
+             INSERT INTO servers (name, invite, owner) VALUES ('Home', 'A', zeroblob(32)), ('Street', 'B', zeroblob(32));
+             INSERT INTO members VALUES (1, zeroblob(32)), (2, zeroblob(32));
+             INSERT INTO groups (server, name) VALUES (1, 'General'), (2, 'Games');
+             INSERT INTO servers (name, invite, owner) VALUES ('Gone', 'C', zeroblob(32));
+             DELETE FROM servers WHERE id = 3;",
         )
         .unwrap();
-        let s = Store::init(db).unwrap();
-        let info = |id| s.server_info(id, &[0; 32]).unwrap();
-        assert_eq!((info(1).name.as_str(), info(1).color), ("Home", ServerColor::Guava));
-        assert_eq!((info(2).name.as_str(), info(2).color), ("Street", ServerColor::PassionFruit));
+        let mut s = Store::init(db).unwrap();
+        let info = |s: &Store, id| s.server_info(id, &[0; 32]).unwrap();
+        let (home, street) = (info(&s, 1), info(&s, 2));
+        assert_eq!((home.name.as_str(), home.color, &home.access), ("Home", ServerColor::Guava, &None));
+        assert_eq!((street.name.as_str(), street.color), ("Street", ServerColor::PassionFruit));
+        assert_eq!((home.members.len(), home.groups.len(), street.groups[0].name.as_str()), (1, 1, "Games"));
+        // The owner's app then creates the key.
+        s.rekey(&[0; 32], 1, &key(1, 1)).unwrap();
+        assert_eq!(info(&s, 1).access.unwrap().epoch, 1);
+        assert_eq!(s.create_server(&[0; 32], "New", ServerColor::Ipe, &key(1, 2)).unwrap(), 4);
     }
 
     #[test]
     fn only_the_owner_manages() {
         let mut s = store();
-        let id = s.create_server(&ANA, "Home", ServerColor::Sky).unwrap();
-        let invite = s.server_info(id, &ANA).unwrap().invite;
-        s.join_server(&BIA, &invite).unwrap();
+        let id = create(&mut s);
+        s.join_server(&BIA, &[1; 16]).unwrap();
         assert!(s.create_group(&BIA, id, "X").is_err());
         assert!(s.delete_server(&BIA, id).is_err());
         assert!(s.leave_server(&ANA, id).is_err());
+        assert_eq!(refusal(s.rekey(&BIA, id, &key(2, 2))), Refusal::OwnerOnly);
+        assert_eq!(refusal(s.grant(&BIA, id, 1, &[])), Refusal::OwnerOnly);
         let g = s.create_group(&ANA, id, "Games").unwrap();
         assert!(s.delete_group(&BIA, g).is_err());
         s.delete_group(&ANA, g).unwrap();
@@ -330,7 +464,7 @@ mod tests {
     #[test]
     fn groups_are_for_members_only() {
         let mut s = store();
-        let id = s.create_server(&ANA, "Home", ServerColor::Sky).unwrap();
+        let id = create(&mut s);
         let g = s.server_info(id, &ANA).unwrap().groups[0].id;
         assert_eq!(s.group_for_member(&ANA, g).unwrap(), id);
         assert!(s.group_for_member(&BIA, g).is_err());
@@ -339,20 +473,44 @@ mod tests {
     #[test]
     fn removing_a_member_replaces_the_invite() {
         let mut s = store();
-        let id = s.create_server(&ANA, "Home", ServerColor::Sky).unwrap();
-        let old = s.server_info(id, &ANA).unwrap().invite;
-        s.join_server(&BIA, &old).unwrap();
-        let refusal = |r: Result<()>| r.unwrap_err().downcast::<Refusal>().unwrap();
-        assert_eq!(refusal(s.remove_member(&BIA, id, &ANA)), Refusal::OwnerOnly);
-        assert_eq!(refusal(s.remove_member(&ANA, id, &ANA)), Refusal::OwnerCannotBeRemoved);
-        assert_eq!(s.server_info(id, &ANA).unwrap().invite, old);
+        let id = create(&mut s);
+        s.join_server(&BIA, &[1; 16]).unwrap();
+        assert_eq!(refusal(s.remove_member(&BIA, id, &ANA, &key(2, 2))), Refusal::OwnerOnly);
+        assert_eq!(refusal(s.remove_member(&ANA, id, &ANA, &key(2, 2))), Refusal::OwnerCannotBeRemoved);
+        assert_eq!(refusal(s.remove_member(&ANA, id, &[9; 32], &key(2, 2))), Refusal::NotAMember);
+        // Not the next epoch: nothing changes, not even the membership.
+        assert_eq!(refusal(s.remove_member(&ANA, id, &BIA, &key(3, 2))), Refusal::StaleKey);
+        assert_eq!(s.members_of(id).unwrap().len(), 2);
 
-        s.remove_member(&ANA, id, &BIA).unwrap();
-        let new = s.server_info(id, &ANA).unwrap().invite;
-        assert_ne!(new, old);
+        s.remove_member(&ANA, id, &BIA, &key(2, 2)).unwrap();
         assert_eq!(s.members_of(id).unwrap(), vec![ANA]);
-        assert!(s.join_server(&BIA, &old).is_err());
-        s.join_server(&BIA, &new).unwrap();
-        assert_eq!(refusal(s.remove_member(&ANA, id, &[9; 32])), Refusal::NotAMember);
+        assert!(s.join_server(&BIA, &[1; 16]).is_err());
+        s.join_server(&BIA, &[2; 16]).unwrap();
+    }
+
+    #[test]
+    fn proofs_and_grants_follow_the_member() {
+        let mut s = store();
+        let id = create(&mut s);
+        s.join_server(&BIA, &[1; 16]).unwrap();
+        let bia = |s: &Store| {
+            let info = s.server_info(id, &BIA).unwrap();
+            let me = info.members.into_iter().find(|m| m.user == BIA).unwrap();
+            (me.proof, me.granted, info.access.unwrap().grant)
+        };
+        assert_eq!(bia(&s), (None, 0, None));
+        assert_eq!(refusal(s.prove(&BIA, id, 2, &[3; 32])), Refusal::StaleKey);
+        s.prove(&BIA, id, 1, &[3; 32]).unwrap();
+        s.rekey(&ANA, id, &key(2, 2)).unwrap();
+        assert_eq!(refusal(s.grant(&ANA, id, 1, &[(BIA, vec![4])])), Refusal::StaleKey);
+        assert!(s.grant(&ANA, id, 2, &[(BIA, vec![4; MAX_GRANT_BYTES + 1])]).is_err());
+        s.grant(&ANA, id, 2, &[(BIA, vec![4]), ([9; 32], vec![5])]).unwrap();
+        assert_eq!(bia(&s), (Some(Proof { epoch: 1, mac: [3; 32] }), 2, Some(vec![4])));
+        // A grant of an older epoch is not handed out.
+        s.rekey(&ANA, id, &key(3, 3)).unwrap();
+        assert_eq!(bia(&s).2, None);
+        s.leave_server(&BIA, id).unwrap();
+        s.join_server(&BIA, &[3; 16]).unwrap();
+        assert_eq!(bia(&s), (None, 0, None), "coming back starts over");
     }
 }

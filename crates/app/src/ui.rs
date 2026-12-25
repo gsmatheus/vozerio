@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 use vozerio_client_core::{
-    Client, Notice, Profile, Status, View,
+    Client, Profile, Status, View,
     audio::{DeviceList, Engine, Problem},
 };
 use vozerio_protocol::{
@@ -31,6 +31,7 @@ pub enum Confirm {
     LeaveServer(ServerId),
     DeleteGroup(ServerId, GroupId),
     RemoveMember(ServerId, UserId),
+    NewCode(ServerId),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -114,11 +115,13 @@ pub struct App {
     pub group_name: String,
     /// Message under the invite field.
     pub invite_error: Option<String>,
-    joining: bool,
+    /// The servers there were when a code was typed, until it leads to one.
+    joining: Option<Vec<ServerId>>,
     pub copied_at: Option<Instant>,
     pub toast: Option<(String, Instant)>,
     /// A removal asked for and not yet confirmed by the server.
-    pub removing: Option<(ServerId, UserId)>,
+    /// Who is being removed, and the server's key epoch from before.
+    pub removing: Option<(ServerId, UserId, u32)>,
     last_group: Option<GroupId>,
     /// The servers that existed when a new one was asked for; whichever shows up besides them is it.
     before: Option<BTreeSet<ServerId>>,
@@ -160,7 +163,7 @@ impl App {
             invite: String::new(),
             group_name: String::new(),
             invite_error: None,
-            joining: false,
+            joining: None,
             copied_at: None,
             toast: None,
             removing: None,
@@ -263,7 +266,9 @@ impl App {
         match screen {
             Screen::Call => view.snapshot.current_group.is_some(),
             Screen::Server(id) | Screen::NewGroup(id) => server(id).is_some(),
-            Screen::Confirm(Confirm::DeleteServer(id) | Confirm::LeaveServer(id)) => server(id).is_some(),
+            Screen::Confirm(Confirm::DeleteServer(id) | Confirm::LeaveServer(id) | Confirm::NewCode(id)) => {
+                server(id).is_some()
+            }
             Screen::Confirm(Confirm::DeleteGroup(id, _)) => server(id).is_some(),
             Screen::Confirm(Confirm::RemoveMember(id, user)) => {
                 server(id).is_some_and(|s| s.members.iter().any(|m| m.user == user))
@@ -307,18 +312,14 @@ impl App {
 
     // ---------- Requests to the server ----------
 
-    /// Asks for a new server and keeps the current ones, to open the new one when it arrives.
-    fn request_server(&mut self, view: &View, msg: ClientMsg) {
-        self.before = Some(view.snapshot.servers.iter().map(|s| s.id).collect());
-        self.client.send(msg);
-    }
-
     pub fn create_server(&mut self, view: &View) {
         match clean_name(&self.server_name) {
             Ok(name) => {
-                self.joining = false;
+                self.joining = None;
+                // Keeps the current ones, to open the new one when it arrives.
+                self.before = Some(view.snapshot.servers.iter().map(|s| s.id).collect());
                 // The design has no server colours, but the protocol asks for one.
-                self.request_server(view, ClientMsg::CreateServer { name, color: ServerColor::default() });
+                self.client.create_server(&name, ServerColor::default());
             }
             Err(e) => self.toast(i18n::refusal(e)),
         }
@@ -329,18 +330,11 @@ impl App {
             self.invite_error = Some(i18n::t().paste_code.clone());
             return;
         }
-        let before = view.snapshot.servers.iter().map(|s| s.id).collect();
         match self.client.join(&self.invite) {
-            Ok(code) => {
+            Ok(()) => {
                 self.invite_error = None;
-                // Members only needed the full invite: nothing changes on the server.
-                if let Some(server) = view.snapshot.servers.iter().find(|s| s.invite == code) {
-                    self.toast(i18n::t().invite_saved.clone());
-                    self.go(Screen::Server(server.id));
-                } else {
-                    self.joining = true;
-                    self.before = Some(before);
-                }
+                self.before = None;
+                self.joining = Some(view.snapshot.servers.iter().map(|s| s.id).collect());
             }
             Err(e) => self.invite_error = Some(i18n::join_error(e)),
         }
@@ -399,6 +393,17 @@ impl App {
             self.before = None;
             self.go(Screen::Server(new.id));
         }
+        // Only once the server is in the list: before that, there is no screen to go to.
+        if let Some(id) = view.joined
+            && view.snapshot.servers.iter().any(|s| s.id == id)
+        {
+            self.client.take_joined();
+            // Members only needed the code: nothing changes on the server.
+            if self.joining.take().is_some_and(|before| before.contains(&id)) {
+                self.toast(i18n::t().invite_saved.clone());
+            }
+            self.go(Screen::Server(id));
+        }
         if view.status == Status::Online && !self.exists(self.screen, view) {
             self.switch(Screen::Home);
         }
@@ -410,24 +415,24 @@ impl App {
         }
         if let Some(notice) = &view.notice {
             let text = i18n::notice(notice);
-            if self.joining && self.before.is_some() && self.invite_field_open(view) {
+            if self.joining.take().is_some() && self.invite_field_open(view) {
                 // An invite error goes under the field, without erasing what was typed.
                 self.invite_error = Some(text);
             } else {
                 self.toast(text);
             }
             self.before = None;
-            // The owner's own call ending is part of a removal; anything else means it did not happen.
-            if *notice != Notice::InviteChanged {
-                self.removing = None;
-            }
+            self.removing = None;
             self.client.clear_notice();
         }
         if view.status != Status::Online {
             self.removing = None;
         }
-        if let Some((id, user)) = self.removing
-            && view.snapshot.servers.iter().any(|s| s.id == id && s.members.iter().all(|m| m.user != user))
+        // Gone and with a new key: someone leaving on their own does not change the code.
+        if let Some((id, user, epoch)) = self.removing
+            && view.snapshot.servers.iter().any(|s| {
+                s.id == id && s.members.iter().all(|m| m.user != user) && s.access.as_ref().is_some_and(|a| a.epoch > epoch)
+            })
         {
             self.removing = None;
             self.toast(i18n::t().invite_replaced.clone());
@@ -473,7 +478,10 @@ impl App {
             match self.screen {
                 Screen::NewGroup(id)
                 | Screen::Confirm(
-                    Confirm::LeaveServer(id) | Confirm::DeleteServer(id) | Confirm::RemoveMember(id, _),
+                    Confirm::LeaveServer(id)
+                    | Confirm::DeleteServer(id)
+                    | Confirm::RemoveMember(id, _)
+                    | Confirm::NewCode(id),
                 ) => {
                     self.switch(Screen::Server(id));
                 }
@@ -728,21 +736,12 @@ pub fn current(view: &View) -> Option<(&ServerInfo, &GroupInfo)> {
     view.snapshot.servers.iter().find_map(|s| Some((s, s.groups.iter().find(|g| g.id == id)?)))
 }
 
-/// The invite code in two halves, to be read out loud.
-pub fn spaced(invite: &str) -> String {
-    match invite.split_at_checked(invite.len().div_ceil(2)) {
-        Some((a, b)) if !b.is_empty() => format!("{a} {b}"),
-        _ => invite.to_owned(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn screen_texts() {
-        assert_eq!(spaced("K7QF2MXR9T"), "K7QF2 MXR9T");
         assert_eq!(i18n::count_people(1), "1 person");
         assert_eq!(i18n::count_people(7), "7 people");
         assert_eq!(i18n::count_people(0), "no one");

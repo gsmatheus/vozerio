@@ -15,7 +15,7 @@ use vozerio_client_core::{
     Language, Status, View,
     audio::{DeviceInfo, DeviceList, Problem},
 };
-use vozerio_protocol::{GroupId, GroupInfo, Member, Participant, ServerColor, ServerInfo, Snapshot};
+use vozerio_protocol::{Access, GroupId, GroupInfo, Member, Participant, ServerColor, ServerInfo, Snapshot};
 
 pub struct Demo {
     pub view: View,
@@ -45,10 +45,13 @@ fn group(id: GroupId, name: &str, people: &[u8]) -> GroupInfo {
 fn server(id: i64, name: &str, members: &[u8], groups: Vec<GroupInfo>) -> ServerInfo {
     let members = members
         .iter()
-        .map(|&n| Member { user: user(n), name: NAMES[n as usize].into(), online: n < 6 })
+        .map(|&n| {
+            let (user, name) = (user(n), NAMES[n as usize].into());
+            Member { user, name, online: n < 6, proof: None, granted: 0 }
+        })
         .collect();
-    let invite = "K7RM2WQXPA".into();
-    ServerInfo { id, name: name.into(), color: ServerColor::Guava, invite, is_owner: true, groups, members }
+    let access = Some(Access { space: [0; 16], epoch: 1, envelope: Vec::new(), grant: None });
+    ServerInfo { id, name: name.into(), color: ServerColor::Guava, access, is_owner: true, groups, members }
 }
 
 fn crowd(id: GroupId, people: usize) -> GroupInfo {
@@ -109,6 +112,7 @@ pub fn load(ctx: &Context, app: &mut App) -> bool {
         13 => (Screen::NewGroup(1), &home, &[]),
         14 => (Screen::Confirm(Confirm::DeleteServer(1)), &home, &[]),
         16 => (Screen::Confirm(Confirm::RemoveMember(1, user(2))), &home, &[]),
+        17 => (Screen::Confirm(Confirm::NewCode(1)), &home, &[]),
         100..200 => (Screen::Call, &home, &[]),
         _ => (Screen::Home, &[], &[]),
     };

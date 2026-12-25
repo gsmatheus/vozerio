@@ -5,12 +5,14 @@
 //!   Server → app: `speaker (u32 BE) + flags (u8) + SFrame frame`.
 //!   The frame is end-to-end encrypted; the flags are in the clear, but authenticated.
 //! - Keys: MLS exchanges its messages over the control stream. The server only orders and forwards them.
+//! - Joining: each server has a key the server never sees. The invite code only unlocks a copy of it,
+//!   and when it changes the owner sends it to each member, sealed to that member's ID.
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 pub const DEFAULT_PORT: u16 = 4720;
 pub const ALPN: &[u8] = b"vozerio/1";
 
@@ -28,6 +30,11 @@ pub const MAX_SERVER_MSG: usize = 4 * 1024 * 1024;
 pub const MAX_OPUS_BYTES: usize = 1000;
 /// A request to join the keys (key package and invite signature) is about 500 bytes.
 pub const MAX_JOIN_BYTES: usize = 2 * 1024;
+/// The server key and the code, encrypted under the code, are about 90 bytes.
+pub const MAX_ENVELOPE_BYTES: usize = 256;
+/// The server key sealed for one person and signed by the owner is about 180 bytes.
+pub const MAX_GRANT_BYTES: usize = 384;
+pub const MAX_GRANTS_PER_MSG: usize = 100;
 /// Frame flag that ends a stretch of speech.
 pub const VOICE_END: u8 = 1;
 /// Flags, SFrame header (up to 17 bytes), Opus and a 16-byte tag.
@@ -47,6 +54,11 @@ pub type UserId = [u8; 32];
 pub type SpeakerId = u32;
 pub type ServerId = i64;
 pub type GroupId = i64;
+/// Random name the owner gives a server's keys, so that they follow it around.
+pub type SpaceId = [u8; 16];
+/// Derived from the invite code: enough to find the server, not to learn the code.
+pub type LookupId = [u8; 16];
+pub type MemberMac = [u8; 32];
 
 /// A server's colour, chosen by whoever creates it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,14 +76,31 @@ impl ServerColor {
     pub const ALL: [Self; 5] = [Self::Guava, Self::PassionFruit, Self::Herb, Self::Sky, Self::Ipe];
 }
 
+/// A server's invite, as the server is allowed to know it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Invitation {
+    pub lookup: LookupId,
+    /// What someone with the code needs, encrypted under the code.
+    pub envelope: Vec<u8>,
+}
+
+/// A new server key and a new code, always together.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Rekey {
+    pub space: SpaceId,
+    /// One more than the current one; the first is 1.
+    pub epoch: u32,
+    pub invitation: Invitation,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ClientMsg {
     /// First message. `signature` covers bytes exported from the TLS session,
     /// so it cannot be replayed on another connection.
     Hello { version: u32, user: UserId, signature: Vec<u8>, name: String },
     SetName(String),
-    CreateServer { name: String, color: ServerColor },
-    JoinServer { invite: String },
+    CreateServer { name: String, color: ServerColor, key: Rekey },
+    JoinServer { lookup: LookupId },
     LeaveServer(ServerId),
     DeleteServer(ServerId),
     CreateGroup { server: ServerId, name: String },
@@ -83,8 +112,14 @@ pub enum ClientMsg {
     SetMuted(bool),
     /// Reply to `CallChange`. Empty `commit`: there was nothing to change.
     CallCommit { group: GroupId, epoch: u64, commit: Vec<u8>, welcome: Vec<u8>, refused: Vec<UserId> },
-    /// The owner takes someone out of the server, which also replaces the invite.
-    RemoveMember { server: ServerId, user: UserId },
+    /// The owner takes someone out of the server, which also replaces the key and the code.
+    RemoveMember { server: ServerId, user: UserId, key: Rekey },
+    /// The owner replaces the key and the code without removing anyone.
+    Rekey { server: ServerId, key: Rekey },
+    /// A member shows the owner that they hold the server key of `epoch`.
+    Prove { server: ServerId, epoch: u32, mac: MemberMac },
+    /// The owner sends the key of `epoch` to members who do not have it.
+    Grant { server: ServerId, epoch: u32, grants: Vec<(UserId, Vec<u8>)> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,6 +173,7 @@ pub enum Refusal {
     KeyExchangeTimeout,
     NotAMember,
     OwnerCannotBeRemoved,
+    StaleKey,
     Internal,
 }
 
@@ -169,10 +205,20 @@ pub struct ServerInfo {
     pub id: ServerId,
     pub name: String,
     pub color: ServerColor,
-    pub invite: String,
+    /// `None`: the owner's app has not created the server key yet.
+    pub access: Option<Access>,
     pub is_owner: bool,
     pub groups: Vec<GroupInfo>,
     pub members: Vec<Member>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Access {
+    pub space: SpaceId,
+    pub epoch: u32,
+    pub envelope: Vec<u8>,
+    /// The key of `epoch`, sealed for whoever receives this state.
+    pub grant: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -197,6 +243,15 @@ pub struct Member {
     pub user: UserId,
     pub name: String,
     pub online: bool,
+    pub proof: Option<Proof>,
+    /// The latest epoch whose key the owner sent them.
+    pub granted: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Proof {
+    pub epoch: u32,
+    pub mac: MemberMac,
 }
 
 pub async fn write_msg<W: AsyncWrite + Unpin, T: Serialize>(w: &mut W, msg: &T) -> Result<()> {
@@ -247,9 +302,9 @@ mod tests {
     #[tokio::test]
     async fn message_round_trip() {
         let (mut a, mut b) = tokio::io::duplex(1024);
-        write_msg(&mut a, &ClientMsg::CreateServer { name: "Home".into(), color: ServerColor::Herb }).await.unwrap();
+        write_msg(&mut a, &ClientMsg::SetName("Ana".into())).await.unwrap();
         let got: ClientMsg = read_msg(&mut b, MAX_CLIENT_MSG).await.unwrap();
-        assert!(matches!(got, ClientMsg::CreateServer { name, color: ServerColor::Herb } if name == "Home"));
+        assert!(matches!(got, ClientMsg::SetName(name) if name == "Ana"));
     }
 
     #[tokio::test]
