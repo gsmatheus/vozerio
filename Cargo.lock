@@ -5889,7 +5889,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vozerio"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "anyhow",
  "ed25519-dalek",
@@ -5912,7 +5912,7 @@ dependencies = [
 
 [[package]]
 name = "vozerio-client-core"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "anyhow",
  "argon2",
@@ -5944,7 +5944,7 @@ dependencies = [
 
 [[package]]
 name = "vozerio-protocol"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "anyhow",
  "postcard",
@@ -5954,7 +5954,7 @@ dependencies = [
 
 [[package]]
 name = "vozerio-server"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "anyhow",
  "bytes",
