@@ -46,6 +46,9 @@ jobs:
         env:
           VOZERIO_HOME: ${{ runner.temp }}\vozerio
           VOZERIO_NO_DIALOG: "1"
+          # Only asks whether it opens: the slow release optimizations are left to the release build.
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
           cargo build --release --locked -p vozerio
           Start-Process target\release\vozerio.exe
