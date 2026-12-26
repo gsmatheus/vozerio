@@ -12,4 +12,6 @@ Details of what was copied are in `crates/screen/ORIGIN.md` and `vendor/egui-win
 
 The programs also include [libvpx](https://chromium.googlesource.com/webm/libvpx) and
 [libyuv](https://chromium.googlesource.com/libyuv/libyuv), linked statically, both under BSD licenses.
-Their full texts are attached to each release.
+Every release package carries these
+texts in `LICENSES.txt`. The source code of each release is at
+<https://github.com/gsmatheus/vozerio>, under its version tag.

@@ -49,22 +49,35 @@ jobs:
       - uses: actions/checkout@v7
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y cmake pkg-config libasound2-dev
+      - uses: ./.github/actions/video-libs
       - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - uses: Swatinem/rust-cache@v2
       - if: env.VOZERIO_DEFAULT_SERVER == ''
         shell: bash
         run: echo "::warning::No VOZERIO_DEFAULT_SERVER variable, so the app will ask for the server address on first use."
       - run: cargo build --release --locked -p vozerio -p vozerio-server
+      - name: Licenses that go inside the packages
+        shell: bash
+        run: |
+          triplet=x64-linux
+          if [ "$RUNNER_OS" = Windows ]; then triplet=x64-windows-static; fi
+          {
+            cat THIRD-PARTY-NOTICES.md
+            for file in LICENSE crates/screen/LICENSE-enigo "$VCPKG_ROOT/installed/$triplet"/share/{libvpx,libyuv}/copyright; do
+              printf '\n==== %s ====\n\n' "${file##*installed/$triplet/}"
+              cat "$file"
+            done
+          } > LICENSES.txt
       - if: runner.os == 'Linux'
         run: |
           for name in vozerio vozerio-server; do
-            tar -czf "$name-$GITHUB_REF_NAME-${{ matrix.target }}.tar.gz" -C target/release "$name"
+            tar -czf "$name-$GITHUB_REF_NAME-${{ matrix.target }}.tar.gz" -C target/release "$name" -C "$PWD" LICENSES.txt
           done
       - if: runner.os == 'Windows'
         shell: pwsh
         run: |
           foreach ($name in "vozerio", "vozerio-server") {
-            Compress-Archive "target/release/$name.exe" "$name-$env:GITHUB_REF_NAME-${{ matrix.target }}.zip"
+            Compress-Archive "target/release/$name.exe", "LICENSES.txt" "$name-$env:GITHUB_REF_NAME-${{ matrix.target }}.zip"
           }
       - uses: actions/upload-artifact@v7
         with:
