@@ -231,5 +231,18 @@
   "update_waiting": "O Vozerio {version} foi baixado. Ele será instalado quando você sair da chamada.",
   "update_restarting": "Reiniciando para atualizar para o Vozerio {version}…",
   "update_failed": "Saiu o Vozerio {version}, mas não foi possível instalá-lo sozinho. Baixe pelo GitHub.",
-  "updated": "Atualizado para o Vozerio {version}."
+  "updated": "Atualizado para o Vozerio {version}.",
+  "version": "Versão {version}",
+  "auto_update": "Atualizar automaticamente",
+  "check_updates": "Procurar atualização",
+  "update_to": "Atualizar para {version}",
+  "update_checking": "Procurando…",
+  "update_latest": "Você está na versão mais recente.",
+  "update_unreachable": "Não deu para procurar. Há internet?",
+  "update_downloading": "Baixando a {version}…",
+  "update_available": "A versão {version} está disponível.",
+  "update_after_call": "A {version} será instalada quando você sair da chamada.",
+  "update_after_server": "A {version} será instalada quando seu servidor for atualizado.",
+  "update_installing": "Instalando a {version}…",
+  "update_not_installed": "Não foi possível instalar a {version}. Baixe pelo GitHub."
 }

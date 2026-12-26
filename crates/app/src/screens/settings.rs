@@ -1,4 +1,4 @@
-//! Settings: name, devices, the microphone test, its cut-off, language, dark mode and the server.
+//! Settings: name, devices, the microphone test, its cut-off, language, dark mode, updates and the server.
 //! The microphone only opens here when the person asks to test it.
 
 use super::Dialog;
@@ -7,6 +7,7 @@ use crate::{
     shape,
     theme::*,
     ui::{App, LEVEL_MAX, Mode, Side, meter},
+    update::{CURRENT, Progress},
     widgets::*,
 };
 use eframe::egui::{
@@ -136,6 +137,8 @@ impl App {
         }
         y += STEP + 4.0;
 
+        y = self.update_rows(ui, row(y));
+
         let value = format!("{} ›", t().other_server);
         let response = self.plain_row(ui, row(y), &t().advanced, &value, 0.0);
         let at = format!("{}: {}", t().server_address, self.address);
@@ -143,6 +146,54 @@ impl App {
             self.open_address();
         }
         y + ROW
+    }
+
+    /// The version, whether it updates on its own and the button that looks for a newer one. Returns
+    /// where the next row goes.
+    fn update_rows(&mut self, ui: &mut Ui, rect: Rect) -> f32 {
+        let p = pal(ui.ctx());
+        let version = fill(&t().version, &[("version", CURRENT)]);
+        let mut y = rect.top();
+        // Development builds do not update themselves: they only say what they are.
+        let Some(progress) = self.updater.as_ref().map(|u| u.progress().clone()) else {
+            BODY.paint(ui, pos2(rect.left(), y + 6.0), &version, p.soft, rect.width());
+            return y + STEP;
+        };
+
+        let auto = self.profile.settings.auto_update;
+        BODY.paint(ui, pos2(rect.left(), y + 6.0), &t().auto_update, p.ink, rect.width() - 60.0);
+        if toggle(ui, pos2(rect.right() - 48.0, y + 6.0), auto, &t().auto_update).clicked() {
+            self.profile.settings.auto_update = !auto;
+            self.save();
+            if let Some(updater) = self.updater.as_mut().filter(|_| !auto) {
+                updater.watch();
+            }
+        }
+        y += STEP + 4.0;
+
+        let button = Rect::from_min_size(pos2(rect.right() - 204.0, y), vec2(204.0, BUTTON));
+        let label = match &progress {
+            Progress::Available(v) => fill(&t().update_to, &[("version", v)]),
+            _ => t().check_updates.clone(),
+        };
+        if button_as(ui, button, "check for updates", &label, Kind::Light).clicked()
+            && let Some(updater) = &mut self.updater
+        {
+            updater.check();
+        }
+        let width = button.left() - rect.left() - 12.0;
+        let status = update_status(&progress);
+        let mut bottom = button.bottom();
+        if status.is_empty() {
+            BODY.paint(ui, pos2(rect.left(), button.center().y - BODY.line_height() / 2.0), &version, p.ink, width);
+        } else {
+            BODY.paint(ui, pos2(rect.left(), y), &version, p.ink, width);
+            let text = SMALL.layout(ui, &status, p.soft, width, 3);
+            let at = pos2(rect.left(), y + BODY.line_height() + 2.0);
+            bottom = bottom.max(at.y + text.size().y);
+            ui.painter().galley(at, text, p.soft);
+        }
+        bottom + 12.0
     }
 
     /// A label on the left and a value on the right, `inset` from the edge.
@@ -457,4 +508,21 @@ impl App {
         }
         picked
     }
+}
+
+/// What to say about the search for a newer version.
+pub fn update_status(progress: &Progress) -> String {
+    let (text, version) = match progress {
+        Progress::Idle => return String::new(),
+        Progress::Checking => return t().update_checking.clone(),
+        Progress::Latest => return t().update_latest.clone(),
+        Progress::Unreachable => return t().update_unreachable.clone(),
+        Progress::Downloading(v) => (&t().update_downloading, v),
+        Progress::Available(v) => (&t().update_available, v),
+        Progress::AfterCall(v) => (&t().update_after_call, v),
+        Progress::AfterServer(v) => (&t().update_after_server, v),
+        Progress::Installing(v) => (&t().update_installing, v),
+        Progress::Failed(v) => (&t().update_not_installed, v),
+    };
+    fill(text, &[("version", version)])
 }

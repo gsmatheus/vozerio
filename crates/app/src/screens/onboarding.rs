@@ -1,7 +1,7 @@
 //! Before being in a group, one question per screen: the name, how to start, and then the invite or
 //! the group's name. Also what can happen on the way to the server.
 
-use super::dialogs::choice_card;
+use super::{dialogs::choice_card, settings::update_status};
 use crate::{
     i18n::{self, fill, t},
     shape::{self, Voice},
@@ -11,7 +11,7 @@ use crate::{
 };
 use eframe::egui::{Align, CornerRadius, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use std::time::Instant;
-use vozerio_client_core::{Status, View, profile::DEFAULT_SERVER};
+use vozerio_client_core::{Failure, Status, View, profile::DEFAULT_SERVER};
 
 /// Where someone without a group is.
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
@@ -233,6 +233,18 @@ impl App {
         }
 
         let mut next = y + 445.0;
+        // Refused for being out of date: the way to update has to be here, the settings are out of reach.
+        if matches!(view.status, Status::Failed(Failure::VersionMismatch)) && self.updater.is_some() {
+            if page.link(ui, next, "check for updates", &t().check_updates)
+                && let Some(updater) = &mut self.updater
+            {
+                updater.check();
+            }
+            next += 32.0;
+            let status = self.updater.as_ref().map(|u| update_status(u.progress())).unwrap_or_default();
+            SMALL.paint_centered(ui, page.x, next, &status, p.soft, page.width);
+            next += 32.0;
+        }
         if let Some(default) = DEFAULT_SERVER.filter(|d| *d != self.address.trim()) {
             if page.link(ui, next, "default server", &t().default_server) {
                 self.address = default.into();

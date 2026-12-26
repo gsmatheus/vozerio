@@ -231,5 +231,18 @@
   "update_waiting": "Vozerio {version} is downloaded. It will be installed when you leave the call.",
   "update_restarting": "Restarting to update to Vozerio {version}…",
   "update_failed": "Vozerio {version} is out, but it could not install itself. Download it from GitHub.",
-  "updated": "Updated to Vozerio {version}."
+  "updated": "Updated to Vozerio {version}.",
+  "version": "Version {version}",
+  "auto_update": "Update automatically",
+  "check_updates": "Check for updates",
+  "update_to": "Update to {version}",
+  "update_checking": "Checking…",
+  "update_latest": "You have the latest version.",
+  "update_unreachable": "Could not check. Are you online?",
+  "update_downloading": "Downloading {version}…",
+  "update_available": "Version {version} is available.",
+  "update_after_call": "{version} installs when you leave the call.",
+  "update_after_server": "{version} installs once your server is updated.",
+  "update_installing": "Installing {version}…",
+  "update_not_installed": "Could not install {version}. Download it from GitHub."
 }

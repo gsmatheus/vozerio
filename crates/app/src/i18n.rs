@@ -55,6 +55,9 @@ texts! {
     refusal_owner_cannot_leave refusal_owner_only refusal_group_not_found refusal_group_full
     refusal_outdated_invite refusal_not_a_member refusal_owner_cannot_be_removed refusal_stale_key id_tooltip
     update_waiting update_restarting update_failed updated
+    version auto_update check_updates update_to update_checking update_latest update_unreachable
+    update_downloading update_available update_after_call update_after_server update_installing
+    update_not_installed
 }
 
 /// The catalog of each language, in the order of `Language::ALL`.
