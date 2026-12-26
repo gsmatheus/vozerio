@@ -52,6 +52,9 @@ pub fn start(keep: bool) {
         // On a secondary thread the app stays open: logging it is enough.
         if std::thread::current().name() == Some("main") {
             tracing::error!("{info}\n{trace}");
+            if crate::opened_again() {
+                std::process::exit(0);
+            }
             alert(&format!("{}\n\n{info}", t().app_stopped));
         } else {
             tracing::error!("thread {:?}: {info}\n{trace}", std::thread::current().name());

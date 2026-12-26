@@ -142,7 +142,8 @@ On Windows, an error that stops the app from opening is also shown in a message 
 not even created, the program never ran: check the antivirus, SmartScreen and the Event Viewer.
 
 If OpenGL does not start on Windows (virtual machines, remote desktop), the app reopens itself using
-DirectX, with square corners. Set `VOZERIO_DIRECTX=1` to force that path.
+DirectX. Set `VOZERIO_DIRECTX=1` to force that path. If the transparent window does not open there
+either, it reopens once more with square corners (`VOZERIO_DIRECTX=opaque`).
 
 ## Run from source
 
