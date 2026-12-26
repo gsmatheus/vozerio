@@ -72,6 +72,8 @@ pub struct Settings {
     pub language: Language,
     /// Install newer releases without being asked.
     pub auto_update: bool,
+    /// The person already chose once what to show of the screen.
+    pub showed_screen: bool,
 }
 
 impl Default for Settings {
@@ -86,6 +88,7 @@ impl Default for Settings {
             known_servers: BTreeMap::new(),
             language: Language::default(),
             auto_update: true,
+            showed_screen: false,
         }
     }
 }

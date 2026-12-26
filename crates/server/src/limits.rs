@@ -64,6 +64,13 @@ impl RateLimit {
         true
     }
 
+    /// Takes what was already used, even beyond what is there, and says how long to wait to pay it back.
+    pub fn spend(&mut self, amount: f64) -> Duration {
+        self.refill();
+        self.tokens -= amount;
+        Duration::from_secs_f64((-self.tokens / self.per_sec).max(0.0))
+    }
+
     fn is_full(&mut self) -> bool {
         self.refill();
         self.tokens >= self.burst

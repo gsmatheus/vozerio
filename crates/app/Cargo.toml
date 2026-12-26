@@ -1,11 +1,13 @@
 [package]
 name = "vozerio"
 version.workspace = true
+license.workspace = true
 edition.workspace = true
 
 [dependencies]
 vozerio-client-core.workspace = true
 vozerio-protocol.workspace = true
+vozerio-screen = { path = "../screen" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

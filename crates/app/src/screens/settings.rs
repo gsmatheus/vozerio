@@ -100,7 +100,7 @@ impl App {
                 ui.allocate_rect(used, Sense::hover());
             });
         if in_call {
-            self.call_footer(ui, view, pane);
+            self.call_footer(ui, view, pane, false);
         }
     }
 

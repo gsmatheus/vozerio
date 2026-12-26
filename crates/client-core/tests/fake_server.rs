@@ -60,7 +60,17 @@ impl Liar {
     fn state(&self, inside: bool, people: &[(UserId, SpeakerId, &str)]) -> ServerMsg {
         let participants = people
             .iter()
-            .map(|&(user, speaker, name)| Participant { speaker, user, name: name.into(), muted: false })
+            .map(|&(user, speaker, name)| Participant {
+                speaker,
+                user,
+                name: name.into(),
+                muted: false,
+                sharing: false,
+                hold: None,
+                watching: None,
+                asking: None,
+                control: None,
+            })
             .collect();
         let group = GroupInfo { id: GROUP, name: "General".into(), talking_for: None, participants };
         let server = ServerInfo {

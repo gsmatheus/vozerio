@@ -4,6 +4,9 @@
 //! - Voice: QUIC datagrams. App → server: `flags (u8) + SFrame frame`.
 //!   Server → app: `speaker (u32 BE) + flags (u8) + SFrame frame`.
 //!   The frame is end-to-end encrypted; the flags are in the clear, but authenticated.
+//! - Screen and remote input: one QUIC stream per frame or batch of input, `kind (u8) + SFrame frame`,
+//!   read in the order they were opened. The server passes a screen only to who is watching it, and
+//!   input only from the person the screen's owner allowed.
 //! - Keys: MLS exchanges its messages over the control stream. The server only orders and forwards them.
 //! - Joining: each server has a key the server never sees. The invite code only unlocks a copy of it,
 //!   and when it changes the owner sends it to each member, sealed to that member's ID.
@@ -12,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 pub const DEFAULT_PORT: u16 = 4720;
 pub const ALPN: &[u8] = b"vozerio/1";
 
@@ -39,6 +42,20 @@ pub const MAX_GRANTS_PER_MSG: usize = 100;
 pub const VOICE_END: u8 = 1;
 /// Flags, SFrame header (up to 17 bytes), Opus and a 16-byte tag.
 pub const MAX_VOICE_BYTES: usize = 1 + 17 + MAX_OPUS_BYTES + 16;
+/// Kinds of packet that travel in a stream of their own. They start where the voice flags end, so
+/// that what was encrypted as one can never be opened as the other.
+pub const PACKET_FRAME: u8 = 2;
+/// A frame that can be shown without the ones before it.
+pub const PACKET_KEYFRAME: u8 = 3;
+pub const PACKET_INPUT: u8 = 4;
+/// Frames sent and not confirmed yet that keep 30 per second going, however far the other end is.
+pub fn frames_on_the_way(rtt: std::time::Duration) -> usize {
+    (2 + rtt.as_millis() as usize / 33).min(10)
+}
+
+/// A whole 4K screen in one frame stays well below this.
+pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_INPUT_BYTES: usize = 2 * 1024;
 pub const MAX_NAME_CHARS: usize = 32;
 pub const MAX_GROUP_PARTICIPANTS: usize = 25;
 pub const MAX_GROUPS_PER_SERVER: usize = 50;
@@ -120,6 +137,20 @@ pub enum ClientMsg {
     Prove { server: ServerId, epoch: u32, mac: MemberMac },
     /// The owner sends the key of `epoch` to members who do not have it.
     Grant { server: ServerId, epoch: u32, grants: Vec<(UserId, Vec<u8>)> },
+    /// Starts or stops showing the screen to the call.
+    ShareScreen(bool),
+    /// Whose screen to receive. Sent again, it asks for a whole frame.
+    Watch(Option<UserId>),
+    /// Asks the owner of the screen being watched to let you use their mouse and keyboard.
+    AskControl(UserId),
+    /// The owner of a screen says who may use it; `None` takes it back.
+    AllowControl(Option<Control>),
+    /// The owner of a screen says no to who asked.
+    RefuseControl(UserId),
+    /// Gives up asking or, if already allowed, gives the mouse and keyboard back.
+    LeaveControl,
+    /// The owner says why what the other person does is being ignored for now.
+    HoldControl(Option<Hold>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,6 +177,25 @@ pub enum ServerMsg {
     CallRefused { group: GroupId, reason: Refusal },
     /// Login turned down for any other reason; the server then closes the connection.
     Refused(Refusal),
+    /// Someone watching needs a whole frame.
+    KeyframeWanted,
+}
+
+/// Permission to use someone's mouse and keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Control {
+    pub user: UserId,
+    /// Chosen at random by the owner each time, so that input from an earlier permission is worthless.
+    pub grant: u64,
+}
+
+/// Why the mouse and keyboard lent to someone do not answer right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Hold {
+    /// The owner is using the mouse.
+    OwnerActive,
+    /// The window in front belongs to an administrator: the system takes only the owner's clicks.
+    AdminWindow,
 }
 
 /// Why the server turned something down. The app words it in the person's language.
@@ -175,6 +225,9 @@ pub enum Refusal {
     OwnerCannotBeRemoved,
     StaleKey,
     Internal,
+    NotInCall,
+    NotSharing,
+    NotWatching,
 }
 
 /// For logs and command-line tools; the app has its own translated text.
@@ -236,6 +289,16 @@ pub struct Participant {
     pub user: UserId,
     pub name: String,
     pub muted: bool,
+    /// Showing the screen to the call.
+    pub sharing: bool,
+    /// Who may use this person's mouse and keyboard.
+    pub control: Option<Control>,
+    pub hold: Option<Hold>,
+    /// Whose screen this person is receiving.
+    pub watching: Option<UserId>,
+    /// Waiting for the owner of that screen to lend the mouse and keyboard. Each request has its
+    /// own number, so that an answer is not taken for the next one.
+    pub asking: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

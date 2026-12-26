@@ -157,7 +157,11 @@ impl App {
             } else {
                 person.name.clone()
             };
-            SMALL.paint(ui, pos2(card.left() + 44.0, y), &text, p.ink, card.width() - 54.0);
+            let end = SMALL.paint(ui, pos2(card.left() + 44.0, y), &text, p.ink, card.width() - 54.0).right();
+            if person.sharing {
+                let room = card.right() - end - 20.0;
+                SMALL.paint(ui, pos2(end.round() + 10.0, y), &t().sharing_mark, p.soft, room);
+            }
         }
 
         if delete {

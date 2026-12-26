@@ -53,11 +53,18 @@ texts! {
     trouble_title need_invite invite_incomplete invite_not_stored invite_saved invite_replaced
     refusal_no_new_servers refusal_too_many_servers refusal_server_limit refusal_group_limit
     refusal_owner_cannot_leave refusal_owner_only refusal_group_not_found refusal_group_full
-    refusal_outdated_invite refusal_not_a_member refusal_owner_cannot_be_removed refusal_stale_key id_tooltip
+    refusal_outdated_invite refusal_not_a_member refusal_owner_cannot_be_removed refusal_stale_key
+    refusal_not_in_call refusal_not_sharing refusal_not_watching id_tooltip
     update_waiting update_restarting update_failed updated
     version auto_update check_updates update_to update_checking update_latest update_unreachable
     update_downloading update_available update_after_call update_after_server update_installing
     update_not_installed
+    share_screen stop_showing show_title show_text screen_number main_screen show_screen showing_screen
+    nobody_watching one_watching two_watching many_watching in_control sharing_mark someone_showing
+    opens_if_wanted see_screen screen_of full_screen leave_full_screen opening_screen ask_control
+    waiting_answer cancel_request control_title control_text control_warning allow not_now controlling
+    release_control owner_active control_paused stop control_taken_back control_ended control_refused
+    admin_window stopped_showing screen_failed screen_wayland
 }
 
 /// The catalog of each language, in the order of `Language::ALL`.
@@ -139,6 +146,9 @@ pub fn refusal(reason: Refusal) -> String {
         Refusal::NotAMember => &t.refusal_not_a_member,
         Refusal::OwnerCannotBeRemoved => &t.refusal_owner_cannot_be_removed,
         Refusal::StaleKey => &t.refusal_stale_key,
+        Refusal::NotInCall => &t.refusal_not_in_call,
+        Refusal::NotSharing => &t.refusal_not_sharing,
+        Refusal::NotWatching => &t.refusal_not_watching,
         Refusal::Internal => &t.refusal_internal,
     };
     text.clone()

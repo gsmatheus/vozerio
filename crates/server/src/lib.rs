@@ -1,8 +1,10 @@
 //! Vozerio server: authenticates people, stores servers and groups and relays voice.
-//! Voice is neither mixed nor decoded here: each frame is copied to the rest of the group.
+//! Voice is neither mixed nor decoded here: each frame is copied to the rest of the group. Screens and
+//! remote input also pass through encrypted.
 
 mod calls;
 mod limits;
+mod screen;
 mod store;
 
 pub use limits::Limits;
@@ -13,6 +15,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use quinn::{Connection, Endpoint, VarInt};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use limits::{Gate, RateLimit};
+use screen::{Lane, Packets, Screens};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     net::{IpAddr, SocketAddr},
@@ -79,6 +82,7 @@ impl Server {
         loop {
             tick.tick().await;
             self.hub.publish_speaking();
+            self.hub.screens.ask_keyframes();
             if let Err(e) = self.hub.drop_stalled() {
                 warn!("ending a stalled key exchange: {e:#}");
             }
@@ -147,8 +151,11 @@ fn tls_config(dir: &Path) -> Result<quinn::ServerConfig> {
     let mut transport = quinn::TransportConfig::default();
     transport
         .max_concurrent_bidi_streams(1u8.into())
+        // Opened up only to who shares or controls a screen.
         .max_concurrent_uni_streams(0u8.into())
         .max_idle_timeout(Some(Duration::from_secs(15).try_into()?))
+        // How much one connection can make the server hold before it is read.
+        .receive_window((2u32 << 20).into())
         // Late voice is useless: a short queue, and quinn drops the oldest.
         .datagram_send_buffer_size(32 * 1024);
     config.transport_config(Arc::new(transport));
@@ -177,12 +184,21 @@ struct Session {
     events: mpsc::Sender<ServerMsg>,
     group: Option<GroupId>,
     muted: bool,
+    /// The group this person's screen is being shown to.
+    sharing: Option<GroupId>,
+    watching: Option<UserId>,
+    control: Option<Control>,
+    hold: Option<Hold>,
+    asking: Option<u32>,
+    lane: Arc<Lane>,
 }
 
 struct Inner {
     store: Store,
     sessions: BTreeMap<SpeakerId, Session>,
     next_speaker: SpeakerId,
+    /// Requests to control a screen so far.
+    asks: u32,
     /// Ongoing conversations.
     calls: HashMap<GroupId, Call>,
 }
@@ -204,20 +220,22 @@ struct Hub {
     /// For each person who may speak, the connections listening. Kept outside the `Mutex`
     /// so voice never waits for the database.
     routes: RwLock<HashMap<SpeakerId, Route>>,
+    screens: Screens,
     gate: Arc<Gate>,
 }
 
 impl Hub {
     fn new(store: Store, gate: Arc<Gate>) -> Self {
         Self {
-            inner: Mutex::new(Inner { store, sessions: BTreeMap::new(), next_speaker: 1, calls: HashMap::new() }),
+            inner: Mutex::new(Inner { store, sessions: BTreeMap::new(), next_speaker: 1, asks: 0, calls: HashMap::new() }),
             routes: RwLock::default(),
+            screens: Screens::default(),
             gate,
         }
     }
 
     /// `ip` is the one at arrival: the connection may change address later, and limits do not follow it.
-    fn connect(&self, user: UserId, name: String, conn: Connection, ip: IpAddr) -> Result<(SpeakerId, Updates)> {
+    fn connect(&self, user: UserId, name: String, conn: Connection, ip: IpAddr) -> Result<(SpeakerId, Updates, Packets)> {
         let mut inner = self.inner.lock().unwrap();
         // IDs cost nothing to create; the total and the rate per address are limited.
         if !inner.store.user_exists(&user)? {
@@ -241,14 +259,31 @@ impl Hub {
         let (state, state_rx) = watch::channel(Snapshot::default());
         let (speaking, speaking_rx) = watch::channel(Vec::new());
         let (events, events_rx) = mpsc::channel(MAX_PENDING_EVENTS);
-        let session = Session { user, ip, name, conn, state, speaking, events, group: None, muted: false };
+        let (lane, packets) = Lane::new();
+        let session = Session {
+            user,
+            ip,
+            name,
+            conn,
+            state,
+            speaking,
+            events,
+            group: None,
+            muted: false,
+            sharing: None,
+            watching: None,
+            control: None,
+            hold: None,
+            asking: None,
+            lane,
+        };
         inner.sessions.insert(speaker, session);
         let published = inner.store.servers_of(&user).and_then(|servers| self.publish(&mut inner, &servers, &[user]));
         if let Err(e) = published {
             inner.sessions.remove(&speaker);
             return Err(e);
         }
-        Ok((speaker, Updates { state: state_rx, speaking: speaking_rx, events: events_rx }))
+        Ok((speaker, Updates { state: state_rx, speaking: speaking_rx, events: events_rx }, packets))
     }
 
     fn disconnect(&self, speaker: SpeakerId) -> Result<()> {
@@ -271,6 +306,8 @@ impl Hub {
         // Who needs the new state: members of these servers and these people.
         let mut servers = Vec::new();
         let mut users = vec![user];
+        // Set once the new routes are in place, so that no frame from the old ones undoes it.
+        let mut catching_up = None;
         match msg {
             ClientMsg::Hello { .. } => return Err(Refusal::UnexpectedMessage.into()),
             ClientMsg::SetName(name) => {
@@ -373,6 +410,84 @@ impl Hub {
                     servers.push(inner.store.group_for_member(&user, id)?);
                 }
             }
+            ClientMsg::ShareScreen(on) => {
+                let group = session.group.ok_or(Refusal::NotInCall)?;
+                session.sharing = on.then_some(group);
+                if on {
+                    session.conn.set_max_concurrent_uni_streams(screen::STREAMS);
+                }
+                servers.push(inner.store.group_for_member(&user, group)?);
+            }
+            ClientMsg::Watch(target) => {
+                let group = session.group.ok_or(Refusal::NotInCall)?;
+                if let Some(target) = target
+                    && screen::owner(&inner.sessions, group, &target).is_none_or(|id| id == speaker)
+                {
+                    return Err(Refusal::NotSharing.into());
+                }
+                let session = inner.sessions.get_mut(&speaker).context("session closed")?;
+                if session.watching != target {
+                    session.asking = None;
+                }
+                session.watching = target;
+                catching_up = Some(session.lane.clone());
+                servers.push(inner.store.group_for_member(&user, group)?);
+            }
+            ClientMsg::AskControl(target) => {
+                let group = session.group.ok_or(Refusal::NotInCall)?;
+                if session.watching != Some(target) {
+                    return Err(Refusal::NotWatching.into());
+                }
+                inner.asks = inner.asks.wrapping_add(1);
+                session.asking = session.asking.or(Some(inner.asks));
+                servers.push(inner.store.group_for_member(&user, group)?);
+            }
+            ClientMsg::RefuseControl(target) => {
+                let group = session.group.ok_or(Refusal::NotInCall)?;
+                let mut others = inner.sessions.values_mut().filter(|s| s.group == Some(group));
+                if let Some(s) = others.find(|s| s.user == target && s.watching == Some(user)) {
+                    s.asking = None;
+                }
+                servers.push(inner.store.group_for_member(&user, group)?);
+            }
+            ClientMsg::LeaveControl => {
+                let group = session.group.ok_or(Refusal::NotInCall)?;
+                session.asking = None;
+                for s in inner.sessions.values_mut().filter(|s| s.group == Some(group)) {
+                    s.control = s.control.filter(|c| c.user != user);
+                }
+                servers.push(inner.store.group_for_member(&user, group)?);
+            }
+            ClientMsg::HoldControl(hold) => {
+                let group = session.group.ok_or(Refusal::NotInCall)?;
+                session.hold = hold;
+                servers.push(inner.store.group_for_member(&user, group)?);
+            }
+            ClientMsg::AllowControl(control) => {
+                let group = session.group.ok_or(Refusal::NotInCall)?;
+                if session.sharing.is_none() {
+                    return Err(Refusal::NotSharing.into());
+                }
+                // Whatever comes next, the previous permission is over.
+                session.control = None;
+                session.hold = None;
+                if let Some(control) = control {
+                    let mut others = inner.sessions.values_mut().filter(|s| s.group == Some(group));
+                    match others.find(|s| s.user == control.user && s.watching == Some(user)) {
+                        Some(s) => {
+                            s.asking = None;
+                            s.conn.set_max_concurrent_uni_streams(screen::STREAMS);
+                        }
+                        None => {
+                            let server = inner.store.group_for_member(&user, group)?;
+                            self.publish(inner, &[server], &users)?;
+                            return Err(Refusal::NotWatching.into());
+                        }
+                    }
+                    inner.sessions.get_mut(&speaker).context("session closed")?.control = Some(control);
+                }
+                servers.push(inner.store.group_for_member(&user, group)?);
+            }
         }
         // Group deleted, server left or person removed: take them out of the call.
         for s in inner.sessions.values_mut() {
@@ -382,7 +497,11 @@ impl Hub {
                 s.group = None;
             }
         }
-        self.publish(inner, &servers, &users)
+        self.publish(inner, &servers, &users)?;
+        if let Some(lane) = catching_up {
+            lane.needs_keyframe();
+        }
+        Ok(())
     }
 
     /// Takes out of the call whoever left a key exchange unanswered, so the others are not stuck.
@@ -410,7 +529,9 @@ impl Hub {
 
     /// Rebuilds voice routes and sends the new state to those affected.
     fn publish(&self, inner: &mut Inner, servers: &[ServerId], users: &[UserId]) -> Result<()> {
+        screen::settle(&mut inner.sessions);
         *self.routes.write().unwrap() = build_routes(&inner.sessions);
+        self.screens.rebuild(&inner.sessions);
         let sessions = &inner.sessions;
         let mut out = Outbox::new();
         inner.calls.retain(|group, call| {
@@ -530,6 +651,11 @@ fn snapshot(inner: &Inner, viewer: &Session) -> Result<Snapshot> {
                     user: s.user,
                     name: s.name.clone(),
                     muted: s.muted,
+                    sharing: s.sharing.is_some(),
+                    control: s.control,
+                    hold: s.hold,
+                    watching: s.watching,
+                    asking: s.asking,
                 })
                 .collect();
         }
@@ -574,7 +700,7 @@ async fn serve(hub: Arc<Hub>, conn: Connection, ip: IpAddr) -> Result<()> {
         let connected = hub.connect(user, name, conn.clone(), ip);
         Ok((user, connected.map_err(|e| ServerMsg::Refused(public(e)))?))
     });
-    let (user, (speaker, updates)) = match accepted {
+    let (user, (speaker, updates, packets)) = match accepted {
         Ok(ok) => ok,
         Err(reply) => {
             write_msg(&mut send, &reply).await?;
@@ -591,6 +717,8 @@ async fn serve(hub: Arc<Hub>, conn: Connection, ip: IpAddr) -> Result<()> {
         r = send_loop(send, speaker, updates, errors_rx) => r,
         r = command_loop(&hub, speaker, recv, errors_tx) => r,
         r = voice_loop(&hub, speaker, &conn) => r,
+        r = screen::receive(&hub.screens, speaker, &conn) => r,
+        r = screen::send(&conn, packets) => r,
     };
     if let Err(e) = hub.disconnect(speaker) {
         warn!("while disconnecting: {e:#}");
