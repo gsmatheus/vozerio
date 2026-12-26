@@ -3,7 +3,7 @@
 //! Each release carries `update.json`, which names every system's program and its hash, signed with
 //! a key whose public half is compiled in here: a file swapped on the way, or in the release, is
 //! refused. The new program takes the old one's place and is opened; if it does not get to show its
-//! window, the old one is put back.
+//! window, the old one is put back. With automatic updates off, nothing happens until it is asked for.
 
 use std::{
     collections::BTreeMap,
@@ -34,7 +34,7 @@ use vozerio_protocol::PROTOCOL_VERSION;
 const KEY: &str = "44b5dc4de8ebad05d7b243a713514fe5d9e55419b57ae0cf1cc3b92a6338d805";
 const RELEASES: &str = "https://github.com/gsmatheus/vozerio/releases";
 
-const CURRENT: &str = env!("CARGO_PKG_VERSION");
+pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const TARGET: &str = if cfg!(windows) { "windows-x86_64" } else { "linux-x86_64" };
 const LARGEST_MANIFEST: u64 = 64 * 1024;
 const LARGEST_PROGRAM: u64 = 200 * 1024 * 1024;
@@ -63,7 +63,11 @@ struct Ready {
 }
 
 enum Message {
+    /// There is a newer version, on its way.
+    Downloading(String),
     Ready(Ready),
+    Latest,
+    Unreachable,
     /// The new program is open: this one can close.
     Installed,
     Failed(String),
@@ -82,6 +86,24 @@ pub enum Update {
     Updated(String),
 }
 
+/// Where the search for a newer version stands, for the settings to say.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum Progress {
+    #[default]
+    Idle,
+    Checking,
+    Latest,
+    Unreachable,
+    Downloading(String),
+    /// Downloaded; automatic updates are off, so it waits to be asked for.
+    Available(String),
+    AfterCall(String),
+    /// It speaks a protocol the server does not speak yet.
+    AfterServer(String),
+    Installing(String),
+    Failed(String),
+}
+
 pub struct Updater {
     ctx: Context,
     /// The program as it was opened: once replaced, the system no longer says where it is.
@@ -93,18 +115,21 @@ pub struct Updater {
     looking: Arc<AtomicBool>,
     looked_again: bool,
     ready: Option<Ready>,
+    /// The person pressed the button: what is found gets installed, automatic or not.
+    asked: bool,
+    progress: Progress,
     frames: u8,
 }
 
 impl Updater {
-    /// Looks for a newer version right away. Only released programs update themselves.
-    pub fn start(ctx: &Context, dir: &Path) -> Option<Self> {
+    /// Looks for a newer version right away, if `auto`. Only released programs update themselves.
+    pub fn start(ctx: &Context, dir: &Path, auto: bool) -> Option<Self> {
         if cfg!(debug_assertions) || cfg!(feature = "demo") || !cfg!(target_arch = "x86_64") {
             return None;
         }
         let exe = std::env::current_exe().inspect_err(|e| tracing::warn!("update: where is the app? {e}")).ok()?;
         let (sender, messages) = channel();
-        let updater = Self {
+        let mut updater = Self {
             ctx: ctx.clone(),
             exe,
             skip: dir.join("update-skip"),
@@ -113,37 +138,75 @@ impl Updater {
             looking: Arc::default(),
             looked_again: false,
             ready: None,
+            asked: false,
+            progress: Progress::Idle,
             frames: 0,
         };
-        updater.look();
+        if auto {
+            updater.watch();
+        }
         Some(updater)
     }
 
+    pub fn progress(&self) -> &Progress {
+        &self.progress
+    }
+
+    /// Looks on its own, leaving alone a version that already failed to start.
+    pub fn watch(&mut self) {
+        if self.ready.is_none() {
+            self.look(true);
+        }
+    }
+
+    /// The person asked: looks again, even for a version that failed before, and installs what it finds.
+    pub fn check(&mut self) {
+        if matches!(self.progress, Progress::Installing(_)) {
+            return;
+        }
+        self.asked = true;
+        if self.ready.is_none() {
+            self.look(false);
+        }
+    }
+
     /// Downloads in the background whatever is newer than this program.
-    fn look(&self) {
+    fn look(&mut self, skip_failed: bool) {
         if self.looking.swap(true, SeqCst) {
             return;
         }
+        self.progress = Progress::Checking;
         let (ctx, sender, looking) = (self.ctx.clone(), self.sender.clone(), self.looking.clone());
-        let skip = fs::read_to_string(&self.skip).unwrap_or_default();
+        let skip = if skip_failed { fs::read_to_string(&self.skip).unwrap_or_default() } else { String::new() };
         thread::spawn(move || {
-            match download(skip.trim()) {
+            let found = |version: &str| {
+                let _ = sender.send(Message::Downloading(version.into()));
+                ctx.request_repaint();
+            };
+            let message = match download(skip.trim(), found) {
                 Ok(Some(ready)) => {
                     tracing::info!("update: {} downloaded", ready.version);
-                    let _ = sender.send(Message::Ready(ready));
-                    ctx.request_repaint();
+                    Message::Ready(ready)
                 }
-                Ok(None) => tracing::info!("update: nothing newer than {CURRENT}"),
+                Ok(None) => {
+                    tracing::info!("update: nothing newer than {CURRENT}");
+                    Message::Latest
+                }
                 // Offline, or no release with updates yet: the app goes on as it is.
-                Err(e) => tracing::warn!("update: {e:#}"),
-            }
+                Err(e) => {
+                    tracing::warn!("update: {e:#}");
+                    Message::Unreachable
+                }
+            };
             looking.store(false, SeqCst);
+            let _ = sender.send(message);
+            ctx.request_repaint();
         });
     }
 
     /// Called once a frame. `free` says nothing would be lost by restarting now; `refused`, that the
-    /// server already asks for another protocol.
-    pub fn frame(&mut self, free: bool, refused: bool) -> Option<Update> {
+    /// server already asks for another protocol; `auto`, that updates install without being asked for.
+    pub fn frame(&mut self, free: bool, refused: bool, auto: bool) -> Option<Update> {
         // By the second frame the window is up: an update that was just installed worked.
         if self.frames < 2 {
             self.frames += 1;
@@ -152,28 +215,45 @@ impl Updater {
             }
         }
         // Left open while the server moved on, there may be a version that did not exist at launch.
-        if refused && !self.looked_again && self.ready.is_none() && !self.looking.load(SeqCst) {
+        if auto && refused && !self.looked_again && self.ready.is_none() && !self.looking.load(SeqCst) {
             self.looked_again = true;
-            self.look();
+            self.look(true);
         }
-        let mut news = None;
-        if let Ok(message) = self.messages.try_recv() {
+        let mut arrived = false;
+        while let Ok(message) = self.messages.try_recv() {
             match message {
+                Message::Downloading(version) => self.progress = Progress::Downloading(version),
                 Message::Ready(ready) => {
-                    news = (!free).then(|| Update::Waiting(ready.version.clone()));
                     self.ready = Some(ready);
+                    arrived = true;
                 }
+                Message::Latest => (self.progress, self.asked) = (Progress::Latest, false),
+                Message::Unreachable => (self.progress, self.asked) = (Progress::Unreachable, false),
                 Message::Installed => return Some(Update::Close),
-                Message::Failed(version) => return Some(Update::Failed(version)),
+                Message::Failed(version) => {
+                    self.progress = Progress::Failed(version.clone());
+                    return Some(Update::Failed(version));
+                }
             }
         }
+        let ready = self.ready.as_ref()?;
+        let version = ready.version.clone();
+        if !(auto || self.asked) {
+            self.progress = Progress::Available(version);
+            return None;
+        }
         // A version that speaks another protocol waits for the server to speak it too.
-        let fits = self.ready.as_ref().is_some_and(|r| r.protocol == PROTOCOL_VERSION || refused);
-        if !(free && fits) {
-            return news.filter(|_| fits);
+        if ready.protocol != PROTOCOL_VERSION && !refused {
+            self.progress = Progress::AfterServer(version);
+            return None;
+        }
+        if !free {
+            self.progress = Progress::AfterCall(version.clone());
+            return arrived.then_some(Update::Waiting(version));
         }
         let ready = self.ready.take()?;
-        let version = ready.version.clone();
+        self.asked = false;
+        self.progress = Progress::Installing(version.clone());
         let (ctx, sender, exe, skip) = (self.ctx.clone(), self.sender.clone(), self.exe.clone(), self.skip.clone());
         thread::spawn(move || {
             let message = match install(&exe, &ready.program).and_then(|()| open(&exe)) {
@@ -198,7 +278,7 @@ impl Updater {
 /// The newer version in the latest release, if there is one, with its signature and hash checked.
 // `ring`, the same as the connection to the server; the warning is only about post-quantum.
 #[allow(deprecated)]
-fn download(skip: &str) -> Result<Option<Ready>> {
+fn download(skip: &str, found: impl Fn(&str)) -> Result<Option<Ready>> {
     let tls = TlsConfig::builder()
         .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .build();
@@ -221,6 +301,7 @@ fn download(skip: &str) -> Result<Option<Ready>> {
         return Ok(None);
     }
     let asset = manifest.assets.get(TARGET).context("the release has nothing for this system")?;
+    found(&manifest.version);
     let url = format!("{RELEASES}/download/v{}/{}", manifest.version, asset.name);
     let packed = get(url, asset.size.min(LARGEST_PROGRAM))?;
     Ok(Some(Ready { program: unpack(&packed, asset)?, version: manifest.version, protocol: manifest.protocol }))
@@ -345,6 +426,37 @@ mod tests {
         assert_eq!(KEY.len(), 64);
         let bytes: Vec<u8> = (0..64).step_by(2).map(|i| u8::from_str_radix(&KEY[i..i + 2], 16).unwrap()).collect();
         VerifyingKey::from_bytes(bytes.as_slice().try_into().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn waits_for_the_button_the_call_and_the_server() {
+        let (sender, messages) = channel();
+        let mut updater = Updater {
+            ctx: Context::default(),
+            exe: std::env::temp_dir().join("vozerio-never-written"),
+            skip: std::env::temp_dir().join("vozerio-never-written-skip"),
+            sender: sender.clone(),
+            messages,
+            looking: Arc::default(),
+            looked_again: false,
+            ready: None,
+            asked: false,
+            progress: Progress::Idle,
+            frames: 2,
+        };
+        let ready = |protocol| Message::Ready(Ready { version: "9.0.0".into(), protocol, program: Vec::new() });
+        let version = || "9.0.0".to_owned();
+
+        sender.send(ready(PROTOCOL_VERSION + 1)).unwrap();
+        assert!(updater.frame(true, false, false).is_none());
+        assert_eq!(*updater.progress(), Progress::Available(version()));
+        updater.check();
+        assert!(updater.frame(true, false, false).is_none());
+        assert_eq!(*updater.progress(), Progress::AfterServer(version()));
+
+        sender.send(ready(PROTOCOL_VERSION)).unwrap();
+        assert!(matches!(updater.frame(false, false, true), Some(Update::Waiting(_))));
+        assert_eq!(*updater.progress(), Progress::AfterCall(version()));
     }
 
     #[test]

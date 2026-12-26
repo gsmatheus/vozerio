@@ -70,6 +70,8 @@ pub struct Settings {
     /// Certificate fingerprint of every server visited.
     pub known_servers: BTreeMap<String, String>,
     pub language: Language,
+    /// Install newer releases without being asked.
+    pub auto_update: bool,
 }
 
 impl Default for Settings {
@@ -83,6 +85,7 @@ impl Default for Settings {
             dark: None,
             known_servers: BTreeMap::new(),
             language: Language::default(),
+            auto_update: true,
         }
     }
 }

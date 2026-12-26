@@ -36,7 +36,8 @@ The interface comes in English (default) and Brazilian Portuguese.
   else carries on without doing anything.
 - **Light and dark themes**, with a layout that adapts from a narrow strip to a wide window.
 - **Reconnects by itself** when the server restarts or the network drops.
-- **Updates itself** from these releases when you open it, never in the middle of a call.
+- **Updates itself** from these releases when you open it, never in the middle of a call. You can turn that off
+  in the settings and update with a button.
 
 ## Screenshots
 

@@ -123,7 +123,7 @@ pub struct App {
     pub scan: Option<mpsc::Receiver<DeviceList>>,
     pub scan_at: Option<Instant>,
     pub menu: Option<Side>,
-    updater: Option<Updater>,
+    pub updater: Option<Updater>,
     pub mini: Option<crate::screens::Mini>,
     /// Frames left to wait for the window to grow back from the mini one.
     pub leaving_mini: u8,
@@ -183,7 +183,7 @@ impl App {
         if crate::demo::load(ctx, &mut app) {
             return app;
         }
-        app.updater = Updater::start(ctx, app.profile.dir());
+        app.updater = Updater::start(ctx, app.profile.dir(), app.profile.settings.auto_update);
         // Without a built-in address, the first time starts by asking for it.
         app.address_open = DEFAULT_SERVER.is_none() && app.profile.settings.known_servers.is_empty();
         // The placeholder is not an address anyone was given: the field shows its example instead.
@@ -645,7 +645,7 @@ impl App {
         let Some(updater) = &mut self.updater else { return };
         let free = view.snapshot.current_group.is_none() && self.dialog.is_none();
         let refused = matches!(view.status, Status::Failed(Failure::VersionMismatch));
-        let (text, version) = match updater.frame(free, refused) {
+        let (text, version) = match updater.frame(free, refused, self.profile.settings.auto_update) {
             None => return,
             Some(Update::Close) => return ctx.send_viewport_cmd(ViewportCommand::Close),
             Some(Update::Waiting(version)) => (&t().update_waiting, version),
