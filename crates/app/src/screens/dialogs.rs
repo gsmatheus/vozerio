@@ -10,7 +10,7 @@ use crate::{
     widgets::*,
 };
 use eframe::egui::{
-    Align, Color32, CornerRadius, Frame, Id, Modal, Pos2, Rect, ScrollArea, Sense, Shape, Ui, UiBuilder,
+    Align, Color32, CornerRadius, Frame, Id, Modal, Pos2, Rect, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder,
     epaint::RectShape, pos2, vec2,
 };
 use vozerio_client_core::{View, invite, profile::DEFAULT_SERVER};
@@ -45,6 +45,10 @@ pub enum Dialog {
     Join,
     Create,
     Name,
+    /// Which screen to show to the call.
+    ShareScreen,
+    /// Someone wants to use this computer's mouse and keyboard.
+    ControlAsked { user: UserId, number: u32 },
 }
 
 impl Dialog {
@@ -59,6 +63,8 @@ impl Dialog {
             Self::Remove(id, user) => server(id).is_some_and(|s| s.members.iter().any(|m| m.user == *user)),
             Self::DeleteRoom(id, room) => server(id).is_some_and(|s| s.groups.iter().any(|g| g.id == *room)),
             Self::OtherGroup | Self::Join | Self::Create | Self::Name => true,
+            Self::ShareScreen => view.snapshot.current_group.is_some(),
+            Self::ControlAsked { user, number } => view.control_asked == Some((*user, *number)),
         }
     }
 
@@ -139,7 +145,7 @@ impl App {
         let full = ui.max_rect();
         let radius = corner(ui);
         let width = match dialog {
-            Dialog::Invite { .. } | Dialog::CodeChanged { .. } => 480.0,
+            Dialog::Invite { .. } | Dialog::CodeChanged { .. } | Dialog::ShareScreen | Dialog::ControlAsked { .. } => 480.0,
             Dialog::OtherGroup => 520.0,
             _ => 440.0,
         };
@@ -236,6 +242,87 @@ impl App {
             Dialog::Join => self.join_dialog(ui, view, card),
             Dialog::Create => self.create_dialog(ui, view, card),
             Dialog::Name => self.name_dialog(ui, view, card),
+            Dialog::ShareScreen => self.share_dialog(ui, card),
+            Dialog::ControlAsked { user, number } => self.control_dialog(ui, view, card, *user, *number),
+        }
+    }
+
+    fn share_dialog(&mut self, ui: &mut Ui, card: &mut Card) {
+        let p = pal(ui.ctx());
+        self.take_pictures(ui.ctx());
+        card.title(ui, &t().show_title, false);
+        card.text(ui, &t().show_text, BODY, p.soft);
+        let count = self.screen.monitors.len();
+        let inner = card.width - 2.0 * PAD;
+        // Side by side as in the design; in a narrow window, one under the other.
+        let beside = inner >= 400.0;
+        let (columns, height) = if beside { (2, 199.0) } else { (1, 92.0) };
+        let width = if beside { (inner - 12.0) / 2.0 } else { inner };
+        let rows = count.div_ceil(columns).max(1);
+        let all = card.next(rows as f32 * (height + 12.0) - 12.0);
+        for (i, monitor) in self.screen.monitors.iter().enumerate() {
+            let (column, row) = ((i % columns) as f32, (i / columns) as f32);
+            let at = all.min + vec2(column * (width + 12.0), row * (height + 12.0));
+            let rect = Rect::from_min_size(at, vec2(width, height));
+            let name = fill(&t().screen_number, &[("number", &(i + 1).to_string())]);
+            let size = format!("{} × {}", monitor.width, monitor.height);
+            let size = if monitor.primary { fill(&t().main_screen, &[("size", &size)]) } else { size };
+            let response = clickable(ui, rect, ("screen", i), &format!("{name}, {size}"));
+            ui.painter().rect_filled(rect, CornerRadius::same(14), p.ground);
+            highlight(ui, &response, rect, 14, p.ink);
+            if self.screen.chosen == i {
+                ui.painter().rect_stroke(rect, CornerRadius::same(14), Stroke::new(2.0, p.ink), StrokeKind::Inside);
+            }
+            let (photo, text) = if beside {
+                (Rect::from_min_size(rect.min + vec2(12.0, 14.0), vec2(178.0, 111.0)), rect.min + vec2(14.0, 133.0))
+            } else {
+                (Rect::from_min_size(rect.min + vec2(12.0, 12.0), vec2(109.0, 68.0)), rect.min + vec2(133.0, 20.0))
+            };
+            ui.painter().rect_filled(photo, CornerRadius::same(8), p.line);
+            if let Some(picture) = self.screen.small.get(&i) {
+                let part = picture.resolution_vec2();
+                let scale = (photo.width() / part.x).min(photo.height() / part.y);
+                let place = Rect::from_center_size(photo.center(), part * scale);
+                let whole = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+                let shape = RectShape::filled(place, CornerRadius::same(8), Color32::WHITE);
+                ui.painter().add(shape.with_texture(picture.id(), whole));
+            }
+            let room = rect.right() - text.x - 8.0;
+            BODY.paint(ui, text, &name, p.ink, room);
+            let below = if beside { 32.0 } else { 26.0 };
+            SMALL.paint(ui, text + vec2(0.0, below), &size, p.soft, room);
+            if response.clicked() {
+                self.screen.chosen = i;
+            }
+        }
+        let number = (self.screen.chosen + 1).to_string();
+        let yes = card.next(BUTTON);
+        let text = fill(&t().show_screen, &[("number", &number)]);
+        if button_as(ui, yes, "show this screen", &text, Kind::Full).clicked() {
+            self.close_dialog();
+            self.show_screen(ui.ctx());
+        }
+        if card.button(ui, &t().cancel, Kind::Text) {
+            self.close_dialog();
+        }
+    }
+
+    /// Closing it in any way is a no.
+    fn control_dialog(&mut self, ui: &mut Ui, view: &View, card: &mut Card, user: UserId, number: u32) {
+        let p = pal(ui.ctx());
+        let people = crate::ui::current(view).map_or(&[][..], |(_, room)| &room.participants);
+        let name = people.iter().find(|p| p.user == user).map_or("?", |p| p.name.as_str());
+        card.title(ui, &fill(&t().control_title, &[("name", name)]), false);
+        card.text(ui, &t().control_text, BODY, p.soft);
+        let warning = SMALL.layout(ui, &t().control_warning, p.ink, card.width - 2.0 * PAD - 36.0, 5);
+        let rect = card.next(warning.size().y + 28.0);
+        ui.painter().rect_filled(rect, CornerRadius::same(12), p.ground);
+        ui.painter().galley(rect.min + vec2(18.0, 14.0), warning, p.ink);
+        if card.button(ui, &t().allow, Kind::Full) && self.settled() {
+            self.answer_control(user, number, true);
+        }
+        if card.button(ui, &t().not_now, Kind::Text) {
+            self.answer_control(user, number, false);
         }
     }
 

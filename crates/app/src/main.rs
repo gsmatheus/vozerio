@@ -2,11 +2,13 @@
 
 #[cfg(feature = "demo")]
 mod demo;
+mod hands;
 mod i18n;
 mod logging;
 mod outlines;
 mod screens;
 mod shape;
+mod sharing;
 mod theme;
 mod ui;
 mod update;
@@ -14,7 +16,10 @@ mod widgets;
 
 use std::{
     process::ExitCode,
-    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
 };
 
 use eframe::egui;
@@ -134,7 +139,7 @@ fn open(drawing: Drawing) -> eframe::Result {
             let profile = Profile::load_default()?;
             let ctx = cc.egui_ctx.clone();
             let client = Client::start(profile.key().clone(), profile.dir(), move || ctx.request_repaint())?;
-            let mut app = ui::App::new(&cc.egui_ctx, profile, client);
+            let mut app = ui::App::new(&cc.egui_ctx, profile, Arc::new(client));
             app.opaque = !transparent;
             Ok(Box::new(app))
         }),

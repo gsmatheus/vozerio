@@ -8,6 +8,7 @@ use crate::{
     keys::Keys,
     membership::{self, Todo},
     net::{self, ConnectError, Failure, Link},
+    screen::{Screen, Wish},
     vault::Vault,
 };
 use anyhow::Result;
@@ -73,6 +74,8 @@ pub struct View {
     pub secured: bool,
     /// Address and fingerprint to remember.
     pub fingerprint: Option<(String, String)>,
+    /// Who is asking to use this computer's mouse and keyboard, and the number of the request.
+    pub control_asked: Option<(UserId, u32)>,
     /// The server the last code led to, until the screen takes it.
     pub joined: Option<ServerId>,
 }
@@ -88,6 +91,8 @@ enum Command {
     SendFor(String, ClientMsg),
     Join(String, CodeKeys),
     Tell(Notice),
+    /// What the person wants to show or watch changed.
+    Screen,
 }
 
 /// Making and opening keys takes long on purpose, so it happens away from the screen and the network.
@@ -118,6 +123,7 @@ pub struct Client {
     view: Arc<Mutex<View>>,
     vault: Arc<Mutex<Vault>>,
     pub audio: Arc<AudioShared>,
+    pub screen: Arc<Screen>,
 }
 
 impl Client {
@@ -128,12 +134,14 @@ impl Client {
         let vault = Arc::new(Mutex::new(Vault::open(dir)?));
         let view = Arc::new(Mutex::new(View::default()));
         let audio = Arc::new(AudioShared::default());
+        let screen = Arc::new(Screen::default());
         let worker = Worker {
             key: key.clone(),
             commands: commands.downgrade(),
             view: view.clone(),
             vault: vault.clone(),
             audio: audio.clone(),
+            screen: screen.clone(),
             changed: Box::new(changed),
             rx,
         };
@@ -141,7 +149,7 @@ impl Client {
         std::thread::Builder::new()
             .name("vozerio-net".into())
             .spawn(move || runtime.block_on(worker.run()))?;
-        Ok(Self { key, commands, view, vault, audio })
+        Ok(Self { key, commands, view, vault, audio, screen })
     }
 
     pub fn view(&self) -> View {
@@ -244,6 +252,56 @@ impl Client {
         self.send(ClientMsg::SetMuted(muted));
     }
 
+    /// Shows this screen to the call. Returns the number to ask `screen` for turns with.
+    pub fn share_screen(&self) -> u32 {
+        let run = self.screen.share();
+        self.command(Command::Screen);
+        run
+    }
+
+    pub fn stop_sharing(&self) {
+        self.screen.stop_sharing();
+        self.command(Command::Screen);
+    }
+
+    /// Receives the screen of someone in the call. Returns the number to ask `screen` for frames with.
+    pub fn watch(&self, user: Option<UserId>) -> u32 {
+        let run = self.screen.watch(user);
+        self.command(Command::Screen);
+        run
+    }
+
+    /// Asks who is being watched to lend their mouse and keyboard.
+    pub fn ask_control(&self, user: UserId) {
+        self.send(ClientMsg::AskControl(user));
+    }
+
+    /// Gives up asking or gives the mouse and keyboard back.
+    pub fn leave_control(&self) {
+        self.send(ClientMsg::LeaveControl);
+    }
+
+    /// Says no to who asked for this computer's mouse and keyboard.
+    pub fn refuse_control(&self, user: UserId) {
+        self.view.lock().unwrap().control_asked = None;
+        self.send(ClientMsg::RefuseControl(user));
+    }
+
+    /// Tells the person in control why nothing answers, and stops obeying while the owner is active.
+    pub fn hold_control(&self, why: Option<Hold>) {
+        if self.screen.hold(why) {
+            self.command(Command::Screen);
+        }
+    }
+
+    /// Lends this computer's mouse and keyboard to one person watching; `None` takes them back at once.
+    pub fn allow_control(&self, user: Option<UserId>) -> Result<()> {
+        self.view.lock().unwrap().control_asked = None;
+        self.screen.allow(user)?;
+        self.command(Command::Screen);
+        Ok(())
+    }
+
     /// Opens microphone and output outside a call, for the settings screen.
     pub fn preview(&self) -> Result<Engine> {
         Engine::start(self.audio.clone(), |_| {})
@@ -262,6 +320,7 @@ struct Worker {
     view: Arc<Mutex<View>>,
     vault: Arc<Mutex<Vault>>,
     audio: Arc<AudioShared>,
+    screen: Arc<Screen>,
     changed: Box<dyn Fn() + Send + Sync>,
     rx: UnboundedReceiver<Command>,
 }
@@ -305,6 +364,7 @@ impl Worker {
         let secured = call.is_some_and(Call::is_ready);
         let me = self.key.verifying_key().to_bytes();
         let mut my_speaker = speaker;
+        let mut control_asked = None;
         if let Some(current) = snapshot.current_group {
             let group = snapshot.servers.iter_mut().flat_map(|s| &mut s.groups).find(|g| g.id == current);
             if let Some(group) = group {
@@ -321,9 +381,19 @@ impl Worker {
                                 user: person.user,
                                 name: listed.filter(|_| person.user == me).map_or(person.name, |p| p.name.clone()),
                                 muted: listed.is_some_and(|p| p.muted),
+                                sharing: listed.is_some_and(|p| p.sharing),
+                                control: listed.and_then(|p| p.control),
+                                hold: listed.and_then(|p| p.hold),
+                                watching: listed.and_then(|p| p.watching),
+                                asking: listed.and_then(|p| p.asking),
                             }
                         })
                         .collect();
+                    self.screen.follow(&me, &group.participants);
+                    if self.screen.wish().sharing {
+                        let asks = |p: &Participant| Some((p.user, p.asking.filter(|_| p.watching == Some(me))?));
+                        control_asked = group.participants.iter().filter_map(asks).min_by_key(|(_, number)| *number);
+                    }
                 } else {
                     // Without keys, it is not yet known who else is listening.
                     group.participants = listed.into_iter().filter(|p| p.user == me).collect();
@@ -337,6 +407,7 @@ impl Worker {
             v.speaker = my_speaker;
             v.snapshot = snapshot;
             v.snapshot_at = Some(at);
+            v.control_asked = control_asked;
         });
     }
 
@@ -617,6 +688,11 @@ impl Worker {
         let mut seen = Seen { snapshot: Snapshot::default(), at: Instant::now() };
         let mut outbox: VecDeque<ClientMsg> = VecDeque::new();
         let mut asked = Asked::new();
+        let me = self.key.verifying_key().to_bytes();
+        let screen = tokio::spawn(self.screen.clone().carry(conn.clone(), me, keys.media()));
+        // What the server already knows about screens.
+        let mut told = Wish::default();
+        let mut screen_group: Option<GroupId> = None;
         // Codes typed, until the server shows what each one opens.
         let mut joining: Vec<CodeKeys> = Vec::new();
         // Group to go back to once the key of its server is here, which server that is, and since when.
@@ -630,6 +706,19 @@ impl Worker {
                 sent_mute = mute;
                 tell(&conn, &mut send, &ClientMsg::SetMuted(mute)).await;
             }
+            // Screens only exist inside a call with keys, and never follow the person into another.
+            let secured = keys.active().filter(|c| c.is_ready()).map(|c| c.group);
+            if secured.is_none() || (screen_group.is_some() && secured != screen_group) {
+                self.screen.leave();
+                told = self.screen.wish();
+                if self.view.lock().unwrap().control_asked.is_some() {
+                    self.update(|v| v.control_asked = None);
+                }
+            }
+            screen_group = secured;
+            let wish = self.screen.wish();
+            outbox.extend(wish.news(&told));
+            told = wish;
             while let Some(msg) = outbox.pop_front() {
                 tell(&conn, &mut send, &msg).await;
             }
@@ -763,7 +852,13 @@ impl Worker {
                         self.show(&keys, &seen, speaker, None);
                         self.notice(Notice::Refused(reason));
                     }
-                    Some(ServerMsg::Error(reason)) => self.notice(Notice::Refused(reason)),
+                    Some(ServerMsg::Error(reason)) => {
+                        if reason == Refusal::NotWatching {
+                            self.screen.permission_refused();
+                        }
+                        self.notice(Notice::Refused(reason));
+                    }
+                    Some(ServerMsg::KeyframeWanted) => self.screen.whole_wanted(),
                     Some(msg @ (ServerMsg::CallStart { .. }
                     | ServerMsg::CallChange { .. }
                     | ServerMsg::CallCommit { .. }
@@ -791,6 +886,8 @@ impl Worker {
                             *home = Some((g, at));
                         }
                     }
+                    // Told to the server at the start of the loop.
+                    Some(Command::Screen) => {}
                     Some(Command::SendFor(print, msg)) => {
                         if print == fingerprint {
                             outbox.push_back(msg);
@@ -831,6 +928,8 @@ impl Worker {
             }
         };
         reader.abort();
+        screen.abort();
+        self.screen.unlink();
         conn.close(0u32.into(), b"");
         // Gives the goodbye time to arrive, so the person leaves the call at once.
         if !matches!(end, End::Lost) {
@@ -857,7 +956,7 @@ impl Worker {
             }
             Some(Command::Tell(notice)) => self.notice(notice),
             Some(
-                Command::Send(_) | Command::SendFor(..) | Command::Join(..) | Command::Enter(_) | Command::RetryNow,
+                Command::Send(_) | Command::SendFor(..) | Command::Join(..) | Command::Enter(_) | Command::RetryNow | Command::Screen,
             ) => {}
         }
         None

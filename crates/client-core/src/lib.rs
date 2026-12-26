@@ -9,6 +9,7 @@ mod keys;
 mod membership;
 pub mod net;
 pub mod profile;
+pub mod screen;
 mod vault;
 
 pub use client::{Client, JoinError, Notice, Status, View};

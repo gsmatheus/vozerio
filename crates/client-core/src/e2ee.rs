@@ -8,7 +8,7 @@
 
 use crate::invite::Secret;
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use openmls::prelude::{
     tls_codec::{Deserialize as _, Serialize as _},
     *,
@@ -67,6 +67,7 @@ pub struct Call {
     /// Which server invite its secret came from.
     pub scope: String,
     me: UserId,
+    key: SigningKey,
     provider: OpenMlsRustCrypto,
     signer: SignatureKeyPair,
     credential: CredentialWithKey,
@@ -107,7 +108,7 @@ impl Call {
         join.extend_from_slice(tag.as_ref());
 
         let scope = scope.to_owned();
-        let call = Self { attempt: 0, group, scope, me, provider, signer, credential, join_key, psk, mls: None };
+        let call = Self { attempt: 0, group, scope, me, key: key.clone(), provider, signer, credential, join_key, psk, mls: None };
         Ok((call, join))
     }
 
@@ -267,19 +268,22 @@ impl Call {
         let Some(mls) = &self.mls else { return Ok(None) };
         let exporter = Exporter(mls, &self.provider);
         let bits = MlsKeyIdBitRange::new(8, 8);
-        let (mut send, mut receive) = (None, HashMap::new());
+        let (mut send, mut receive) = (HashMap::new(), HashMap::new());
         for person in self.people() {
-            let id = MlsKeyId::try_new(0u64, mls.epoch().as_u64(), u64::from(person.leaf), bits)?;
-            if person.user == self.me {
-                send = Some(EncryptionKey::derive_from_mls(FRAME_SUITE, &exporter, id)?);
-            } else {
-                let key = DecryptionKey::derive_from_mls(FRAME_SUITE, &exporter, id)?;
-                let replay = ReplayAttackProtection::new(id.into(), Tolerance::try_new(REPLAY_WINDOW)?);
-                receive.insert(id.into(), Remote { user: person.user, key, replay });
+            for channel in [Channel::Voice, Channel::Screen, Channel::Input] {
+                let id = MlsKeyId::try_new(channel as u64, mls.epoch().as_u64(), u64::from(person.leaf), bits)?;
+                if person.user == self.me {
+                    send.insert(channel, EncryptionKey::derive_from_mls(FRAME_SUITE, &exporter, id)?);
+                } else {
+                    let key = DecryptionKey::derive_from_mls(FRAME_SUITE, &exporter, id)?;
+                    let replay = ReplayAttackProtection::new(id.into(), Tolerance::try_new(REPLAY_WINDOW)?);
+                    receive.insert(id.into(), Remote { user: person.user, channel, key, replay });
+                }
             }
         }
-        let send = send.context("you are not in the group")?;
-        Ok(self.moment().map(|moment| Epoch { moment, sent: None, send, receive }))
+        ensure!(!send.is_empty(), "you are not in the group");
+        let signer = self.key.clone();
+        Ok(self.moment().map(|moment| Epoch { moment, sent: None, signer, send, receive }))
     }
 
     fn moment(&self) -> Option<(Vec<u8>, u64)> {
@@ -313,8 +317,27 @@ impl MlsExporter for Exporter<'_> {
     }
 }
 
+/// Each has its own keys, so nothing sent in one can be passed off as another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Channel {
+    Voice = 0,
+    Screen = 1,
+    Input = 2,
+}
+
+impl Channel {
+    fn of(kind: u8) -> Option<Self> {
+        match kind {
+            PACKET_FRAME | PACKET_KEYFRAME => Some(Self::Screen),
+            PACKET_INPUT => Some(Self::Input),
+            _ => None,
+        }
+    }
+}
+
 struct Remote {
     user: UserId,
+    channel: Channel,
     key: DecryptionKey,
     replay: ReplayAttackProtection,
 }
@@ -322,10 +345,35 @@ struct Remote {
 struct Epoch {
     /// Key group and epoch: tells whether two changes ended in the same keys.
     moment: (Vec<u8>, u64),
-    /// Last number encrypted with `send`.
+    /// Last voice number encrypted.
     sent: Option<u32>,
-    send: EncryptionKey,
+    signer: SigningKey,
+    send: HashMap<Channel, EncryptionKey>,
     receive: HashMap<u64, Remote>,
+}
+
+const SIGNATURE_BYTES: usize = 64;
+
+/// What the sender of a screen or input packet signs. Everyone in the call can work out everyone's
+/// frame keys, so only the signature proves who is moving the mouse.
+fn signed_packet(moment: &(Vec<u8>, u64), number: u64, clear: &[u8], body: &[u8]) -> Vec<u8> {
+    let (group, epoch) = moment;
+    let lengths = [group.len() as u64, *epoch, number, clear.len() as u64].map(u64::to_be_bytes).concat();
+    [b"vozerio packet v1".as_slice(), &lengths, group, clear, body].concat()
+}
+
+/// What is authenticated without being encrypted: the kind and, for input, whose computer it is for.
+fn clear_part(kind: u8, target: Option<&UserId>) -> Vec<u8> {
+    let target = target.map_or(&[][..], |t| t.as_slice());
+    [&[kind][..], target].concat()
+}
+
+/// A screen or input packet, from who really sent it.
+pub struct Opened {
+    pub user: UserId,
+    /// One more than the previous of the same kind of channel.
+    pub number: u64,
+    pub body: Vec<u8>,
 }
 
 /// The frame number comes from the audio, which never restarts it: one key never repeats a number.
@@ -351,6 +399,8 @@ pub fn mixer_id(user: &UserId) -> SpeakerId {
 pub struct Media {
     current: Option<Epoch>,
     old: Option<(Instant, Epoch)>,
+    /// Packets already numbered. They go on through key changes, so a gap always means a loss.
+    packets: HashMap<Channel, u64>,
 }
 
 impl Media {
@@ -388,7 +438,7 @@ impl Media {
         let flags = if opus.is_empty() { VOICE_END } else { 0 };
         let mut number = Number(seq.into());
         let frame = MediaFrame::try_with_meta_data(&mut number, opus, [flags]).ok()?;
-        Some(frame.encrypt(&epoch.send).ok()?.as_ref().to_vec())
+        Some(frame.encrypt(epoch.send.get(&Channel::Voice)?).ok()?.as_ref().to_vec())
     }
 
     /// Takes `speaker + flags + sframe` and returns `speaker + seq + opus`. Who spoke is decided by
@@ -403,11 +453,48 @@ impl Media {
         let old = self.old.as_mut().map(|(_, e)| e);
         // Epoch bits can collide between keys; whichever opens it wins.
         for epoch in [self.current.as_mut(), old].into_iter().flatten() {
-            let Some(remote) = epoch.receive.get_mut(&id) else { continue };
+            let remote = epoch.receive.get_mut(&id).filter(|r| r.channel == Channel::Voice);
+            let Some(remote) = remote else { continue };
             let Ok(opened) = frame.validated_decrypt(&remote.key, &mut remote.replay) else { continue };
             let seq = u32::try_from(opened.counter()).ok()?;
             let opus = if flags[0] & VOICE_END == 0 { opened.payload() } else { &[] };
             return Some([&mixer_id(&remote.user).to_be_bytes()[..], &seq.to_be_bytes(), opus].concat());
+        }
+        None
+    }
+
+    /// Encrypts and signs a screen or input packet: `kind + sframe`.
+    pub fn seal_packet(&mut self, kind: u8, target: Option<&UserId>, body: &[u8]) -> Option<Vec<u8>> {
+        let channel = Channel::of(kind)?;
+        let epoch = self.current.as_ref()?;
+        let number = self.packets.entry(channel).or_default();
+        *number += 1;
+        let clear = clear_part(kind, target);
+        let signature = epoch.signer.sign(&signed_packet(&epoch.moment, *number, &clear, body)).to_bytes();
+        let plain = [&signature, body].concat();
+        let frame = MediaFrame::try_with_meta_data(&mut Number(*number), &plain, &clear).ok()?;
+        let sealed = frame.encrypt(epoch.send.get(&channel)?).ok()?;
+        // Whoever opens it puts the target back: it only opens on the right computer.
+        Some([&[kind], &sealed.as_ref()[clear.len()..]].concat())
+    }
+
+    pub fn open_packet(&mut self, packet: &[u8], me: &UserId) -> Option<Opened> {
+        let (&kind, sealed) = packet.split_first()?;
+        let channel = Channel::of(kind)?;
+        let clear = clear_part(kind, (channel == Channel::Input).then_some(me));
+        let frame = EncryptedFrameView::try_with_meta_data(sealed, &clear).ok()?;
+        let id = frame.header().key_id();
+        let old = self.old.as_mut().filter(|(until, _)| *until >= Instant::now()).map(|(_, e)| e);
+        for epoch in [self.current.as_mut(), old].into_iter().flatten() {
+            let remote = epoch.receive.get_mut(&id).filter(|r| r.channel == channel);
+            let Some(remote) = remote else { continue };
+            let Ok(opened) = frame.validated_decrypt(&remote.key, &mut remote.replay) else { continue };
+            let number = opened.counter();
+            let (signature, body) = opened.payload().split_at_checked(SIGNATURE_BYTES)?;
+            let signed = signed_packet(&epoch.moment, number, &clear, body);
+            let author = VerifyingKey::from_bytes(&remote.user).ok()?;
+            author.verify_strict(&signed, &Signature::from_slice(signature).ok()?).ok()?;
+            return Some(Opened { user: remote.user, number, body: body.to_vec() });
         }
         None
     }
@@ -471,6 +558,61 @@ mod tests {
         ana.rotate();
         bia.rotate();
         (ana, bia)
+    }
+
+    #[test]
+    fn screen_and_input_packets_prove_who_sent_them() {
+        let (mut ana, mut bia) = pair();
+        let (to_ana, to_bia) = (ana.user, bia.user);
+
+        let frame = ana.media.seal_packet(PACKET_KEYFRAME, None, b"pixels").unwrap();
+        let input = bia.media.seal_packet(PACKET_INPUT, Some(&to_ana), b"click").unwrap();
+        assert!(!frame.windows(6).any(|w| w == b"pixels"));
+
+        // What the server could do with them: pass off a frame as another kind, deliver input to
+        // someone else, change a byte or send it all again.
+        let mut other = frame.clone();
+        other[0] = PACKET_FRAME;
+        assert!(bia.media.open_packet(&other, &to_bia).is_none());
+        other[0] = PACKET_INPUT;
+        assert!(bia.media.open_packet(&other, &to_bia).is_none());
+        let mut changed = frame.clone();
+        *changed.last_mut().unwrap() ^= 1;
+        assert!(bia.media.open_packet(&changed, &to_bia).is_none());
+        assert!(ana.media.open_packet(&input, &to_bia).is_none(), "input meant for another computer");
+        assert!(ana.media.open_packet(&[], &to_ana).is_none());
+
+        let opened = bia.media.open_packet(&frame, &to_bia).unwrap();
+        assert_eq!((opened.user, opened.number, &opened.body[..]), (to_ana, 1, &b"pixels"[..]));
+        assert!(bia.media.open_packet(&frame, &to_bia).is_none(), "sent again");
+        let opened = ana.media.open_packet(&input, &to_ana).unwrap();
+        assert_eq!((opened.user, &opened.body[..]), (to_bia, &b"click"[..]));
+
+        // Everyone in the call can work out Bia's frame key; without her ID it is of no use.
+        bia.media.current.as_mut().unwrap().signer = SigningKey::from_bytes(&[3; 32]);
+        let forged = bia.media.seal_packet(PACKET_INPUT, Some(&to_ana), b"click").unwrap();
+        assert!(ana.media.open_packet(&forged, &to_ana).is_none());
+    }
+
+    #[test]
+    fn packet_numbers_go_on_through_a_key_change() {
+        let (mut ana, mut bia) = pair();
+        let first = ana.media.seal_packet(PACKET_KEYFRAME, None, b"1").unwrap();
+        assert_eq!(bia.media.open_packet(&first, &bia.user).unwrap().number, 1);
+        let late = ana.media.seal_packet(PACKET_FRAME, None, b"2").unwrap();
+
+        let mut caio = member(3);
+        let change = ana.call.commit(&[caio.request()], &[]).unwrap();
+        ana.call.apply(&change.commit, true).unwrap();
+        bia.call.apply(&change.commit, false).unwrap();
+        assert!(caio.call.join(&change.welcome).unwrap());
+        for who in [&mut ana, &mut bia, &mut caio] {
+            who.rotate();
+        }
+        let third = ana.media.seal_packet(PACKET_FRAME, None, b"3").unwrap();
+        assert_eq!(bia.media.open_packet(&late, &bia.user).unwrap().number, 2);
+        assert_eq!(bia.media.open_packet(&third, &bia.user).unwrap().number, 3);
+        assert!(caio.media.open_packet(&late, &caio.user).is_none(), "from before they came");
     }
 
     #[test]

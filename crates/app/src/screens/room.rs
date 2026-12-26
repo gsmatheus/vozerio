@@ -18,6 +18,8 @@ use vozerio_protocol::{GroupInfo, Participant, ServerInfo};
 
 /// How long a person takes to show up in the call.
 const BIRTH: f64 = 0.25;
+/// One more button in the footer of a narrow window.
+const STACKED: f32 = 56.0;
 const SMALLEST_SHAPE: f32 = 48.0;
 /// Gap and name under a shape.
 const UNDER: f32 = 30.0;
@@ -88,6 +90,8 @@ struct Spot {
     y: f32,
     /// Widest a line may be.
     width: f32,
+    /// What a warning takes at the top.
+    below: f32,
 }
 
 impl App {
@@ -114,6 +118,7 @@ impl App {
             x: pane.center().x.round(),
             y: pane.top() + ((pane.height() - 640.0) / 2.0).round() + shift,
             width: pane.width() - 40.0,
+            below: if !banner { 0.0 } else if narrow { 80.0 } else { 52.0 },
         };
         match self.room(view) {
             Some((server, room)) if view.snapshot.current_group == Some(room.id) => {
@@ -184,10 +189,18 @@ impl App {
     }
 
     fn in_the_call(&mut self, ui: &mut Ui, view: &View, at: Spot, server: &ServerInfo, room: &GroupInfo) {
+        if self.screen.watched.is_some() {
+            self.watched_view(ui, view, at.pane, at.narrow, at.below);
+            return self.call_footer(ui, view, at.pane, false);
+        }
         let p = pal(ui.ctx());
-        let title = if at.narrow { 81.0 } else { 147.0 };
-        TITLE.paint_centered(ui, at.x, at.y + title, room_name(server, room), p.ink, at.width);
         let alone = room.participants.iter().all(|x| x.speaker == view.speaker);
+        let notice = self.notice_height(view, at.narrow);
+        // The design moves everything up to make room for what it says about a screen.
+        let up = if notice.is_some() && !at.narrow && !alone { 45.0 } else { 0.0 };
+        let share = self.share_label(view).filter(|_| !alone || notice.is_some());
+        let title = if at.narrow { 81.0 } else { 147.0 } - up;
+        TITLE.paint_centered(ui, at.x, at.y + title, room_name(server, room), p.ink, at.width);
         let subtitle = at.y + title + if alone { 49.0 } else { 54.0 };
         let text = if alone { &t().solo_text } else { &t().in_call_text };
         let below = BODY.paint_block(ui, at.x, subtitle, text, p.soft, at.width).bottom();
@@ -201,18 +214,34 @@ impl App {
                 self.person(ui, view, me, center, &grid);
             }
             let invite = Rect::from_min_size(pos2(at.x - 130.0, at.y + 404.0), vec2(260.0, BUTTON));
-            if button_as(ui, invite, "invite from the room", &t().invite_friends, Kind::Light).clicked() {
+            if notice.is_some() {
+                self.screen_notice(ui, view, at.x, invite.top(), at.width);
+            } else if button_as(ui, invite, "invite from the room", &t().invite_friends, Kind::Light).clicked() {
                 self.open(Dialog::Invite { server: server.id, first: false });
             }
         } else {
             let top = below + 16.0;
             let half = at.pane.width() / 2.0 - if at.narrow { 20.0 } else { 40.0 };
-            let bottom = at.pane.bottom() - if at.narrow { 160.0 } else { 119.0 };
-            let area = Rect::from_min_max(pos2(at.x - half, top), pos2(at.x + half, bottom));
+            let foot = match (at.narrow, share) {
+                (false, _) => 119.0,
+                (true, None) => 160.0,
+                (true, Some(_)) => 160.0 + STACKED,
+            };
+            let bottom = at.pane.bottom() - foot;
+            // Below the names there may still be a line about the microphone.
+            let gap = if at.narrow { 52.0 } else { 28.0 };
+            let end = notice.map_or(bottom, |height| bottom - height - gap);
+            let area = Rect::from_min_max(pos2(at.x - half, top), pos2(at.x + half, end));
             // The design puts everyone a little above the middle of the window.
-            self.people(ui, view, &people, area, Some(at.y + 323.0));
+            let middle = at.y + 323.0 - up;
+            let used = self.people(ui, view, &people, area, Some(middle));
+            if let Some(height) = notice {
+                // Right under them, as in the design, unless they need the whole place.
+                let under = (middle + used / 2.0 + 14.0).max(at.y + 402.0).min(bottom - height - 12.0);
+                self.screen_notice(ui, view, at.x, if at.narrow { bottom - height - 12.0 } else { under }, at.width);
+            }
         }
-        self.call_footer(ui, view, at.pane);
+        self.call_footer(ui, view, at.pane, share.is_some());
     }
 
     /// Others are talking and you are only looking.
@@ -378,19 +407,23 @@ impl App {
     }
 
     /// Your microphone and the way out.
-    pub(super) fn call_footer(&mut self, ui: &mut Ui, view: &View, pane: Rect) {
+    pub(super) fn call_footer(&mut self, ui: &mut Ui, view: &View, pane: Rect, share: bool) {
         let p = pal(ui.ctx());
         let (x, width) = (pane.center().x.round(), pane.width() - 40.0);
         let output = self.client.audio.output_problem().filter(|_| !cfg!(feature = "demo"));
         let leave_width = button_width(ui, &t().leave_call);
+        let share = self.share_label(view).filter(|_| share);
+        // The two texts take turns in the same place.
+        let share_width = button_width(ui, &t().share_screen).max(button_width(ui, &t().stop_showing)).max(176.0);
+        let extra = if share.is_some() { share_width + 12.0 } else { 0.0 };
         let (pill, leave) = if self.mode == Mode::Narrow {
-            let pill = Rect::from_min_size(pos2(x - 120.0, pane.bottom() - 144.0), vec2(240.0, 68.0));
+            let pill = Rect::from_min_size(pos2(x - 120.0, pane.bottom() - 144.0 - if share.is_some() { STACKED } else { 0.0 }), vec2(240.0, 68.0));
             let leave = Rect::from_min_size(pos2(pane.left() + 20.0, pane.bottom() - 64.0), vec2(width, BUTTON));
             (pill, leave)
         } else {
-            let left = (x - (240.0 + 12.0 + leave_width) / 2.0).round();
+            let left = (x - (240.0 + 12.0 + extra + leave_width) / 2.0).round();
             let pill = Rect::from_min_size(pos2(left, pane.bottom() - 103.0), vec2(240.0, 68.0));
-            let leave = Rect::from_min_size(pos2(pill.right() + 12.0, pill.top() + 12.0), vec2(leave_width, BUTTON));
+            let leave = Rect::from_min_size(pos2(pill.right() + 12.0 + extra, pill.top() + 12.0), vec2(leave_width, BUTTON));
             (pill, leave)
         };
         if let Some(problem) = output {
@@ -401,6 +434,16 @@ impl App {
             SMALL.paint_centered(ui, x, pill.top() - 24.0, text, p.soft, width);
         }
         self.mic_pill(ui, view, pill);
+        if let Some(text) = share {
+            let rect = if self.mode == Mode::Narrow {
+                leave.translate(vec2(0.0, -STACKED))
+            } else {
+                Rect::from_min_size(pos2(pill.right() + 12.0, leave.top()), vec2(share_width, BUTTON))
+            };
+            if button_as(ui, rect, "share screen", text, Kind::Light).clicked() {
+                self.share_clicked(ui.ctx(), view);
+            }
+        }
         if button_in(ui, leave, &t().leave_call, Kind::Light).clicked() {
             self.leave();
         }

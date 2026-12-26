@@ -1,0 +1,35 @@
+[package]
+name = "vozerio-screen"
+version.workspace = true
+license.workspace = true
+# The edition of the RustDesk files.
+edition = "2021"
+
+[dependencies]
+anyhow.workspace = true
+log = "0.4"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+libloading = "0.8"
+# The same version and parts winit already brings.
+x11rb = { version = "0.13", features = ["xinput", "xtest"] }
+x11-dl = "2.21"
+
+[target.'cfg(windows)'.dependencies]
+winapi = { version = "0.3", features = ["impl-default", "dxgi", "dxgi1_2", "dxgi1_5", "dxgi1_6", "d3d11", "winuser", "winbase", "wingdi", "winerror", "errhandlingapi", "libloaderapi", "handleapi", "processthreadsapi", "securitybaseapi", "winnt"] }
+
+[build-dependencies]
+bindgen = "0.72"
+
+[lib]
+# The copied examples in the doc comments name the crate they came from.
+doctest = false
+
+[lints.clippy]
+# Mostly RustDesk files, kept close to the originals.
+all = "allow"
+
+[lints.rust]
+unused = { level = "allow", priority = -1 }
+unexpected_cfgs = "allow"

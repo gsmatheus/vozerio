@@ -2,7 +2,7 @@
 
 use crate::{
     i18n::{self, fill, t},
-    screens::{Dialog, Page, Step},
+    screens::{Dialog, Page, Screens, Step},
     shape,
     theme::*,
     update::{Update, Updater},
@@ -15,7 +15,7 @@ use eframe::egui::{
 };
 use std::{
     collections::{BTreeSet, HashMap},
-    sync::{Once, atomic::Ordering::Relaxed, mpsc},
+    sync::{Arc, Once, atomic::Ordering::Relaxed, mpsc},
     time::{Duration, Instant},
 };
 use vozerio_client_core::{
@@ -79,7 +79,7 @@ impl Mode {
 pub struct App {
     pub opaque: bool,
     pub profile: Profile,
-    pub client: Client,
+    pub client: Arc<Client>,
     /// The group and the room on screen. Looking around never changes the call.
     pub selected: Option<(ServerId, Option<GroupId>)>,
     pub page: Page,
@@ -127,12 +127,15 @@ pub struct App {
     pub mini: Option<crate::screens::Mini>,
     /// Frames left to wait for the window to grow back from the mini one.
     pub leaving_mini: u8,
+    pub screen: Screens,
+    /// The notice on screen is one about a screen, drawn smaller.
+    pub small_toast: bool,
     #[cfg(feature = "demo")]
     pub demo: Option<crate::demo::Demo>,
 }
 
 impl App {
-    pub fn new(ctx: &egui::Context, profile: Profile, client: Client) -> Self {
+    pub fn new(ctx: &egui::Context, profile: Profile, client: Arc<Client>) -> Self {
         let settings = &profile.settings;
         i18n::set(settings.language);
         install(ctx, settings.dark);
@@ -176,6 +179,8 @@ impl App {
             updater: None,
             mini: None,
             leaving_mini: 0,
+            screen: Screens::default(),
+            small_toast: false,
             #[cfg(feature = "demo")]
             demo: None,
         };
@@ -232,6 +237,7 @@ impl App {
 
     pub fn toast(&mut self, text: impl Into<String>) {
         self.toast = Some((text.into(), Instant::now()));
+        self.small_toast = false;
     }
 
     // ---------- What is on screen ----------
@@ -512,6 +518,10 @@ impl App {
     }
 
     fn keys(&mut self, ui: &Ui, view: &View) {
+        // Every key goes to the computer being controlled.
+        if self.screen.typing {
+            return;
+        }
         let writing = ui.ctx().egui_wants_keyboard_input();
         if view.snapshot.current_group.is_some()
             && !writing
@@ -539,15 +549,33 @@ impl App {
         ui.ctx().request_repaint_after(TOAST_FOR.saturating_sub(since.elapsed()));
         let p = pal(ui.ctx());
         let full = ui.max_rect();
-        let galley = BODY.layout(ui, text, p.paper, (full.width() - 120.0).min(480.0), 3);
-        let size = galley.size() + vec2(20.0 + 48.0, 20.0);
-        let rect = Rect::from_min_size(pos2(full.center().x - size.x / 2.0, full.top() + BAR + 8.0), size);
+        let small = self.small_toast;
+        let narrow = self.mode == Mode::Narrow && !self.screen.full;
+        let style = if small { SMALL } else { BODY };
+        // The design keeps these dark in both modes, over someone's screen as well.
+        let (fill, ink) = if small { (DARK.paper, egui::Color32::WHITE) } else { (p.ink, p.paper) };
+        let room = if small { full.width() - 90.0 } else { (full.width() - 120.0).min(480.0) };
+        let galley = style.layout(ui, text, ink, room, 3);
+        let size = if small {
+            galley.size().ceil() + vec2(20.0 + 50.0, 24.0)
+        } else {
+            galley.size() + vec2(20.0 + 48.0, 20.0)
+        };
+        let (x, y) = match (small, self.screen.full, narrow) {
+            (true, true, _) => (full.center().x, 68.0),
+            // Beside the list and before the window's buttons.
+            (true, false, false) => ((full.left() + 264.0 + full.right() - 106.0) / 2.0, 2.0),
+            _ => (full.center().x, BAR + 8.0),
+        };
+        let rect = Rect::from_min_size(pos2((x - size.x / 2.0).round(), full.top() + y), size);
         let mut closed = false;
         egui::Area::new(Id::unique("toast")).order(Order::Foreground).fixed_pos(rect.min).show(ui.ctx(), |ui| {
             let response = widgets::clickable(ui, rect, "close notice", &i18n::t().close_notice);
-            ui.painter().rect_filled(rect, CornerRadius::same(14), p.ink);
-            ui.painter().galley(rect.min + vec2(20.0, 10.0), galley, p.paper);
-            Icon::Close.paint(ui, pos2(rect.right() - 24.0, rect.center().y), 16.0, p.paper);
+            ui.painter().rect_filled(rect, CornerRadius::same(14), fill);
+            let inside = if small { 12.0 } else { 10.0 };
+            ui.painter().galley(rect.min + vec2(20.0, inside), galley, ink);
+            let (from_right, size) = if small { (27.0, 12.0) } else { (24.0, 16.0) };
+            Icon::Close.paint(ui, pos2(rect.right() - from_right, rect.center().y), size, ink);
             closed = response.clicked();
         });
         if closed {
@@ -671,6 +699,15 @@ impl App {
                 return;
             }
         }
+        #[cfg(feature = "demo")]
+        if let Some((picture, paused)) = self.demo.as_ref().and_then(|d| d.desktop.clone()) {
+            return crate::screens::demo_desktop(ui, &picture, paused);
+        }
+        if self.full_screen(ui, view) {
+            self.dialogs(ui, view);
+            self.show_toast(ui);
+            return;
+        }
         widgets::drag_area(ui, full);
 
         self.mode = Mode::of(full.width());
@@ -712,7 +749,13 @@ impl eframe::App for App {
         palette.paper.to_normalized_gamma_f32()
     }
 
-    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+    /// Also runs while the window is hidden, which is when someone's request most often arrives.
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        let view = self.view();
+        self.follow_screens(ctx, &view);
+    }
+
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         static SHOWN: Once = Once::new();
         // From the second one on, the first did reach the screen.
         crate::SHOWN.store(SHOWN.is_completed(), std::sync::atomic::Ordering::Relaxed);
@@ -720,6 +763,7 @@ impl eframe::App for App {
         let view = self.view();
         self.follow(&view);
         self.update(ui.ctx(), &view);
+        self.screens_start();
         CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
             // Fixed positions: each screen decides where everything goes.
             ui.scope_builder(UiBuilder::new().max_rect(ui.max_rect()), |ui| {
@@ -731,6 +775,8 @@ impl eframe::App for App {
                 }
             });
         });
+        self.screens_end(ui.ctx(), frame);
+        self.control_strip(ui, &view);
         self.keep_painting(ui, &view);
     }
 }

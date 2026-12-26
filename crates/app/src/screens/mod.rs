@@ -5,12 +5,16 @@ mod mini;
 mod narrow;
 mod onboarding;
 mod room;
+mod screen;
 mod settings;
 mod sidebar;
 
 pub use dialogs::Dialog;
 pub use mini::Mini;
 pub use onboarding::Step;
+pub use screen::Screens;
+#[cfg(feature = "demo")]
+pub use screen::demo_desktop;
 
 use crate::{
     i18n::t,

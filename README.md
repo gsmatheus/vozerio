@@ -16,7 +16,7 @@ A small Rust server of your own sits in the middle.
 
 </div>
 
-Vozerio does voice and nothing else: no video, no screen sharing and no text chat.
+Vozerio is for talking, and for showing your screen while you do: no camera and no text chat.
 The interface comes in English (default) and Brazilian Portuguese.
 
 ## Features
@@ -25,7 +25,10 @@ The interface comes in English (default) and Brazilian Portuguese.
 - **Groups and voice rooms.** Create a group, send your friends the ready-made invite message with its short
   code like `K7QF-2MXR-9TDW`, and add more rooms when you want to split up. You see who is in each room
   before joining.
-- **End-to-end encrypted calls.** The server relays the voice but cannot listen to it.
+- **End-to-end encrypted calls.** The server relays the voice and the screen but cannot hear or see them.
+- **Screen sharing and remote control.** Show one of your screens to the call. Someone watching can ask to use
+  your mouse and keyboard; nothing happens unless you allow it, a strip stays on top while they do,
+  moving your own mouse pauses theirs, and `Ctrl+Alt+Esc` takes it back.
 - **See who is talking.** Everyone gets a shape drawn from their ID, the same on every computer.
   Filled means the microphone is open, ripples mean they are speaking, and an outline means muted.
 - **One key to mute.** Press `M` during a call.
@@ -150,7 +153,20 @@ either, it reopens once more with square corners (`VOZERIO_DIRECTX=opaque`).
 You need Rust 1.95 or newer, `cmake` and a C compiler. On Ubuntu, Zorin or Debian:
 
 ```bash
-sudo apt install build-essential cmake pkg-config libasound2-dev
+sudo apt install build-essential cmake pkg-config libasound2-dev nasm libclang-dev \
+  libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev
+```
+
+The app also needs libvpx and libyuv, linked statically from [vcpkg](https://github.com/microsoft/vcpkg)
+(the server does not). Install them once and point `VCPKG_ROOT` at vcpkg. On Windows the triplet is
+`x64-windows-static`, and `libclang` comes with [LLVM](https://llvm.org).
+
+```bash
+git clone https://github.com/microsoft/vcpkg ~/vcpkg && ~/vcpkg/bootstrap-vcpkg.sh
+```
+
+```bash
+~/vcpkg/vcpkg install libvpx:x64-linux libyuv:x64-linux && export VCPKG_ROOT=~/vcpkg
 ```
 
 Server (UDP port 4720, data in `./data`):
@@ -196,7 +212,8 @@ Run a single copy of the service: the database and the calls live inside it.
 
 </details>
 
-Apps and server must speak the same protocol; 0.0.4 and 0.0.5 do. Coming from 0.0.3 or older, update both
+Apps and server must speak the same protocol; 0.0.4 to 0.0.7 do, and screen sharing changed it
+after that, so update the server and the apps together. Coming from 0.0.3 or older, update both
 together and restart the server: old data is converted automatically. Invites from before stop working: the
 owner of each group connects first, which creates its new code, and every member pastes that code once
 under "Create or join another group".
@@ -214,6 +231,7 @@ flowchart LR
 | --- | --- | --- |
 | Protocol | `crates/protocol` | Messages exchanged between app and server |
 | Server | `crates/server` | Checks the ID, stores groups and rooms (SQLite) and relays encrypted voice |
+| Screen | `crates/screen` | Screen capture, video and remote mouse and keyboard |
 | App core | `crates/client-core` | Identity, connection, encryption, microphone, codec and playback |
 | App | `crates/app` | Screens (egui) |
 
@@ -223,6 +241,8 @@ flowchart LR
   the ID, so keep a copy. Anyone who copies it can pose as you.
 - **Voice:** Opus at a constant 32 kbps over QUIC datagrams. The server copies each frame to the rest
   of the group and cannot decode it.
+- **Screen:** VP9 video, one QUIC stream per frame, sent only to who asked to watch. Frames and remote
+  input are encrypted like the voice, and the server accepts input only from the person you allowed.
 - **End-to-end encryption:** each call is an [MLS](https://www.rfc-editor.org/rfc/rfc9420) group, and
   every frame is encrypted with [SFrame](https://www.rfc-editor.org/rfc/rfc9605). Keys change whenever
   someone joins or leaves. The list of people in a call comes from the key group, not from the server.
@@ -252,6 +272,8 @@ flowchart LR
 - A member who has the current code, working with a dishonest server, could hand newcomers a false key.
 - Networks that block UDP cannot connect.
 - The mini window cannot stay on top on Wayland.
+- Screens cannot be shared from a Linux Wayland session.
+- When the controlling side is Windows, the Windows key and Alt+Tab act on their own computer.
 - There is no macOS build.
 
 ## Development
@@ -293,3 +315,8 @@ its public half is in `crates/app/src/update.rs`.
 
 To ship an app that connects to a server without asking, set the repository variable
 `VOZERIO_DEFAULT_SERVER` to its address. The address then travels inside the public download.
+
+## License
+
+Vozerio is licensed under the [GNU AGPL 3.0](LICENSE). Code taken from other projects keeps its own
+license, listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
