@@ -22,6 +22,11 @@ getrandom = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+# egui-winit 0.38.1 with two changes for transparent windows on Windows, marked with VOZERIO in its
+# lib.rs. egui offers no way to ask winit for either.
+[patch.crates-io]
+egui-winit = { path = "vendor/egui-winit" }
+
 [profile.release]
 strip = true
 # A smaller binary that runs faster, for a slower build.

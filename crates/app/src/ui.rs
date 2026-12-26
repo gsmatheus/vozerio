@@ -714,6 +714,8 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         static SHOWN: Once = Once::new();
+        // From the second one on, the first did reach the screen.
+        crate::SHOWN.store(SHOWN.is_completed(), std::sync::atomic::Ordering::Relaxed);
         SHOWN.call_once(|| tracing::info!("first screen drawn"));
         let view = self.view();
         self.follow(&view);

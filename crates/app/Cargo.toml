@@ -37,6 +37,7 @@ flate2 = "1"
 # On Windows there is a second path, DirectX (wgpu), for machines without OpenGL 2.
 [target.'cfg(windows)'.dependencies]
 eframe = { version = "0.38", default-features = false, features = ["wgpu"] }
+egui-winit = { version = "0.38", default-features = false }
 windows-sys = { version = "0.61", features = [
     "Win32_System_Console",
     "Win32_System_Diagnostics_Debug",
