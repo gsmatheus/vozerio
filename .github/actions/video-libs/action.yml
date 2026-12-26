@@ -1,0 +1,25 @@
+name: Video libraries
+description: libvpx and libyuv, static, from the runner's vcpkg, for crates/screen
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        cache="$RUNNER_TEMP/vcpkg-cache"
+        mkdir -p "$cache"
+        echo "VCPKG_ROOT=$VCPKG_INSTALLATION_ROOT" >> "$GITHUB_ENV"
+        echo "VCPKG_BINARY_SOURCES=clear;files,$cache,readwrite" >> "$GITHUB_ENV"
+    - uses: actions/cache@v6
+      with:
+        path: ${{ runner.temp }}/vcpkg-cache
+        key: vcpkg-${{ runner.os }}-${{ hashFiles('.github/actions/video-libs/action.yml') }}
+    - if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y nasm libclang-dev libxcb1-dev libxcb-shm0-dev libxcb-randr0-dev
+    - shell: bash
+      run: |
+        triplet=x64-linux
+        if [ "$RUNNER_OS" = Windows ]; then triplet=x64-windows-static; fi
+        "$VCPKG_INSTALLATION_ROOT/vcpkg" install "libvpx:$triplet" "libyuv:$triplet"
